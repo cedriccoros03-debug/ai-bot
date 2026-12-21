@@ -4,21 +4,25 @@ import re
 import time
 import sqlite3
 import asyncio
-import discord
-
-from datetime import timedelta, datetime, timezone
 from collections import defaultdict, deque
+from datetime import datetime, timedelta, timezone
+
+import discord
 from discord.ext import commands, tasks
 from discord import app_commands
 from openai import OpenAI
 
-# ==========================================
-# CONFIGURATION
-# ==========================================
+
+# ==================================================
+# SETTINGS
+# ==================================================
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 OPENAI_KEY = os.getenv("OPENAI_API_KEY")
 AI_MODEL = os.getenv("AI_MODEL", "gpt-4.1-mini")
+
+# Username na pinayagan sa admin commands
+AUTHORIZED_USERNAME = "adorable_armadillo_06327"
 
 if not TOKEN:
     raise RuntimeError("DISCORD_TOKEN is missing!")
@@ -38,91 +42,87 @@ bot = commands.Bot(
 
 DB = "sz_agent.sqlite3"
 
-# Add your prohibited words here using commas
 BAD_WORDS = [
-    word.strip().lower()
+    word.strip().casefold()
     for word in os.getenv("BAD_WORDS", "").split(",")
     if word.strip()
 ]
 
-# URL detection
 URL_PATTERN = re.compile(
-    r"(?i)(https?://|www\.|discord\.gg/|discord(?:app)?\.com/invite/|"
-    r"\b[a-z0-9-]+\.(?:com|net|org|gg|io|dev|app|xyz|ph|site|"
-    r"online|info|co|me|tv|link|cloud|github|pages)\b)"
+    r"(?i)(https?://|www\.|discord\.gg/|"
+    r"discord(?:app)?\.com/invite/|"
+    r"\b[a-z0-9-]+\.(?:com|net|org|gg|io|dev|app|xyz|ph|"
+    r"site|online|info|co|me|tv|link|cloud|github|pages)\b)"
 )
 
-spam_messages = defaultdict(lambda: deque())
-last_questions = {}
+spam_messages = defaultdict(deque)
+startup_done = False
 
-# ==========================================
+
+# ==================================================
 # DATABASE
-# ==========================================
+# ==================================================
+
+def db_connect():
+    return sqlite3.connect(DB)
+
 
 def setup_db():
-    con = sqlite3.connect(DB)
-    con.execute("""
-        CREATE TABLE IF NOT EXISTS warnings (
-            guild_id INTEGER,
-            user_id INTEGER,
-            count INTEGER DEFAULT 0,
-            PRIMARY KEY (guild_id, user_id)
-        )
-    """)
-    con.execute("""
-        CREATE TABLE IF NOT EXISTS image_access (
-            guild_id INTEGER,
-            channel_id INTEGER,
-            user_id INTEGER,
-            expires INTEGER,
-            PRIMARY KEY (guild_id, channel_id, user_id)
-        )
-    """)
-    con.commit()
-    con.close()
+    with db_connect() as con:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS warnings (
+                guild_id INTEGER,
+                user_id INTEGER,
+                count INTEGER DEFAULT 0,
+                PRIMARY KEY (guild_id, user_id)
+            )
+        """)
+
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS image_access (
+                guild_id INTEGER,
+                channel_id INTEGER,
+                user_id INTEGER,
+                expires REAL,
+                original_attach TEXT,
+                PRIMARY KEY (guild_id, channel_id, user_id)
+            )
+        """)
 
 
 def get_warnings(guild_id, user_id):
-    con = sqlite3.connect(DB)
-    row = con.execute(
-        "SELECT count FROM warnings WHERE guild_id=? AND user_id=?",
-        (guild_id, user_id)
-    ).fetchone()
-    con.close()
+    with db_connect() as con:
+        row = con.execute(
+            "SELECT count FROM warnings WHERE guild_id=? AND user_id=?",
+            (guild_id, user_id)
+        ).fetchone()
+
     return row[0] if row else 0
 
 
-def set_warnings(guild_id, user_id, count):
-    con = sqlite3.connect(DB)
-    con.execute("""
-        INSERT INTO warnings (guild_id, user_id, count)
-        VALUES (?, ?, ?)
-        ON CONFLICT(guild_id, user_id)
-        DO UPDATE SET count=excluded.count
-    """, (guild_id, user_id, count))
-    con.commit()
-    con.close()
+def clear_warnings(guild_id, user_id):
+    with db_connect() as con:
+        con.execute(
+            "DELETE FROM warnings WHERE guild_id=? AND user_id=?",
+            (guild_id, user_id)
+        )
 
 
-# ==========================================
-# PERMISSIONS
-# ==========================================
+# ==================================================
+# AUTHORIZATION
+# ==================================================
 
-def is_owner(ctx):
+def authorized(user):
     return (
-        ctx.guild is not None
-        and ctx.author.id == ctx.guild.owner_id
-    )
-
-
-async def owner_slash(interaction: discord.Interaction):
-    return (
-        interaction.guild is not None
-        and interaction.user.id == interaction.guild.owner_id
+        str(user.name).casefold()
+        == AUTHORIZED_USERNAME.casefold()
     )
 
 
 async def public_log(guild, message):
+    if not guild:
+        return
+
     channel = discord.utils.get(
         guild.text_channels,
         name="moderation-logs"
@@ -130,678 +130,1099 @@ async def public_log(guild, message):
 
     if channel:
         try:
-            await channel.send(message)
+            await channel.send(
+                message,
+                allowed_mentions=discord.AllowedMentions.none()
+            )
         except discord.HTTPException:
             pass
 
 
-async def warning(member, reason):
+def prefix_authorized():
+    async def predicate(ctx):
+        if not authorized(ctx.author):
+            await public_log(
+                ctx.guild,
+                f"⛔ **Unauthorized command attempt**\n"
+                f"User: {ctx.author.mention}\n"
+                f"Command: `{ctx.message.content[:150]}`"
+            )
+            await ctx.reply(
+                "❌ Script Zone account only.",
+                mention_author=False
+            )
+            return False
+
+        return True
+
+    return commands.check(predicate)
+
+
+def slash_authorized():
+    async def predicate(interaction):
+        if not interaction.guild or not authorized(interaction.user):
+            if interaction.guild:
+                await public_log(
+                    interaction.guild,
+                    f"⛔ **Unauthorized slash command attempt**\n"
+                    f"User: {interaction.user.mention}\n"
+                    f"Command: `/{interaction.command.name if interaction.command else 'unknown'}`"
+                )
+            return False
+
+        return True
+
+    return app_commands.check(predicate)
+
+
+# ==================================================
+# MODERATION HELPERS
+# ==================================================
+
+async def warn_member(member, reason):
     guild = member.guild
-    count = get_warnings(guild.id, member.id) + 1
-    set_warnings(guild.id, member.id, count)
+
+    with db_connect() as con:
+        con.execute("""
+            INSERT INTO warnings (guild_id, user_id, count)
+            VALUES (?, ?, 1)
+            ON CONFLICT(guild_id, user_id)
+            DO UPDATE SET count = count + 1
+        """, (guild.id, member.id))
+
+    count = get_warnings(guild.id, member.id)
 
     await public_log(
         guild,
-        f"⚠️ **WARNING {count}/4**\n"
+        f"⚠️ **Warning issued**\n"
+        f"Member: {member.mention}\n"
+        f"Reason: {reason}\n"
+        f"Warnings: **{count}/4**"
+    )
+
+    if count == 4:
+        try:
+            await member.timeout(
+                timedelta(hours=24),
+                reason="Reached 4 warnings"
+            )
+
+            await public_log(
+                guild,
+                f"⏳ **Automatic 24-hour timeout**\n"
+                f"Member: {member.mention}\n"
+                f"Reason: Reached 4 warnings"
+            )
+        except discord.HTTPException as error:
+            await public_log(
+                guild,
+                f"❌ Could not timeout {member.mention}: `{error}`"
+            )
+
+    return count
+
+
+async def bot_can_manage(member):
+    me = member.guild.me
+
+    if not me:
+        return False
+
+    return (
+        member.id != member.guild.owner_id
+        and member.top_role < me.top_role
+        and member.id != me.id
+    )
+
+
+async def check_role(role, guild):
+    me = guild.me
+
+    return (
+        role != guild.default_role
+        and not role.managed
+        and me is not None
+        and role < me.top_role
+    )
+
+
+def original_permission_text(value):
+    if value is None:
+        return "none"
+    return "true" if value else "false"
+
+
+def permission_from_text(value):
+    if value == "none":
+        return None
+    return value == "true"
+
+
+async def restore_image_access(guild, channel, member):
+    with db_connect() as con:
+        row = con.execute("""
+            SELECT original_attach FROM image_access
+            WHERE guild_id=? AND channel_id=? AND user_id=?
+        """, (guild.id, channel.id, member.id)).fetchone()
+
+        if not row:
+            return False
+
+        original = permission_from_text(row[0])
+
+        overwrite = channel.overwrites_for(member)
+        overwrite.attach_files = original
+
+        try:
+            await channel.set_permissions(
+                member,
+                overwrite=overwrite,
+                reason="Temporary image access expired"
+            )
+        except discord.HTTPException:
+            return False
+
+        con.execute("""
+            DELETE FROM image_access
+            WHERE guild_id=? AND channel_id=? AND user_id=?
+        """, (guild.id, channel.id, member.id))
+
+    await public_log(
+        guild,
+        f"🖼️ **Temporary image access expired**\n"
+        f"Member: {member.mention}\n"
+        f"Channel: {channel.mention}"
+    )
+
+    return True
+
+
+# ==================================================
+# TEMPORARY IMAGE ACCESS EXPIRY
+# ==================================================
+
+@tasks.loop(seconds=15)
+async def check_image_expiry():
+    now = time.time()
+
+    with db_connect() as con:
+        rows = con.execute("""
+            SELECT guild_id, channel_id, user_id
+            FROM image_access
+            WHERE expires <= ?
+        """, (now,)).fetchall()
+
+    for guild_id, channel_id, user_id in rows:
+        guild = bot.get_guild(guild_id)
+
+        if not guild:
+            continue
+
+        channel = guild.get_channel(channel_id)
+        member = guild.get_member(user_id)
+
+        if channel and member:
+            await restore_image_access(guild, channel, member)
+
+
+@check_image_expiry.before_loop
+async def before_image_expiry():
+    await bot.wait_until_ready()
+
+
+# ==================================================
+# EVENTS
+# ==================================================
+
+@bot.event
+async def on_ready():
+    global startup_done
+
+    setup_db()
+
+    if not startup_done:
+        startup_done = True
+
+        if not check_image_expiry.is_running():
+            check_image_expiry.start()
+
+        try:
+            synced = await bot.tree.sync()
+            print(f"Synced {len(synced)} slash commands.")
+        except Exception as error:
+            print("Slash sync error:", error)
+
+    print(f"Logged in as {bot.user}")
+
+
+@bot.event
+async def on_message(message):
+    if message.author.bot or not message.guild:
+        return
+
+    # Process mention commands first
+    await bot.process_commands(message)
+
+    # Script Zone account is exempt from automatic filters
+    if authorized(message.author):
+        return
+
+    content = message.content.casefold()
+
+    # Link filter
+    if URL_PATTERN.search(message.content):
+        try:
+            await message.delete()
+        except discord.HTTPException:
+            pass
+
+        await public_log(
+            message.guild,
+            f"🔗 **Link removed**\n"
+            f"Member: {message.author.mention}\n"
+            f"Channel: {message.channel.mention}"
+        )
+
+        await warn_member(message.author, "Posting a link")
+        return
+
+    # Bad word filter
+    found_bad_word = any(
+        re.search(
+            r"(?<!\w)" + re.escape(word) + r"(?!\w)",
+            content
+        )
+        for word in BAD_WORDS
+    )
+
+    if found_bad_word:
+        try:
+            await message.delete()
+        except discord.HTTPException:
+            pass
+
+        await public_log(
+            message.guild,
+            f"🚫 **Prohibited language removed**\n"
+            f"Member: {message.author.mention}\n"
+            f"Channel: {message.channel.mention}"
+        )
+
+        await warn_member(
+            message.author,
+            "Using prohibited language"
+        )
+        return
+
+    # Anti-spam: 3 messages within 8 seconds
+    now = time.time()
+    key = (message.guild.id, message.author.id)
+
+    queue = spam_messages[key]
+    queue.append((now, message))
+
+    while queue and now - queue[0][0] > 8:
+        queue.popleft()
+
+    if len(queue) >= 3:
+        messages_to_delete = list(queue)
+        queue.clear()
+
+        deleted = 0
+
+        for _, msg in messages_to_delete:
+            try:
+                await msg.delete()
+                deleted += 1
+            except discord.HTTPException:
+                pass
+
+        await public_log(
+            message.guild,
+            f"🚨 **Anti-spam activated**\n"
+            f"Member: {message.author.mention}\n"
+            f"Channel: {message.channel.mention}\n"
+            f"Messages removed: **{deleted}**"
+        )
+
+        await warn_member(message.author, "Repeated messages")
+        return
+
+    # AI works when someone mentions the bot
+    if bot.user and bot.user in message.mentions and ai:
+        question = message.content.replace(
+            f"<@{bot.user.id}>", ""
+        ).replace(
+            f"<@!{bot.user.id}>", ""
+        ).strip()
+
+        if not question:
+            return
+
+        try:
+            response = await asyncio.to_thread(
+                ai.chat.completions.create,
+                model=AI_MODEL,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are SCRIPT ZONE AGENT, a helpful "
+                            "Discord server assistant. Reply naturally, "
+                            "use the language the member uses, and keep "
+                            "answers clear and friendly. Never claim to "
+                            "perform moderation actions yourself."
+                        )
+                    },
+                    {
+                        "role": "user",
+                        "content": question[:4000]
+                    }
+                ],
+                max_tokens=500
+            )
+
+            answer = response.choices[0].message.content or "No response."
+
+            await message.reply(
+                answer[:1900],
+                mention_author=False
+            )
+
+            await public_log(
+                message.guild,
+                f"🤖 **AI assistant used**\n"
+                f"Member: {message.author.mention}\n"
+                f"Channel: {message.channel.mention}\n"
+                f"Note: AI replied. Message content is not logged."
+            )
+
+        except Exception as error:
+            print("AI error:", error)
+            await message.reply(
+                "❌ AI is temporarily unavailable.",
+                mention_author=False
+            )
+
+
+# ==================================================
+# HELP
+# ==================================================
+
+HELP_TEXT = """
+**『🤖』SCRIPT ZONE AGENT COMMANDS**
+
+**Moderation**
+`@Bot clean 10`
+`@Bot kick @member reason`
+`@Bot ban @member reason`
+`@Bot timeout @member 10m reason`
+`@Bot untimeout @member`
+`@Bot warnings @member`
+`@Bot secondchance @member`
+
+**Roles**
+`@Bot giverole @member @role`
+`@Bot removerole @member @role`
+`@Bot roles @member`
+
+**Other**
+`@Bot announce message`
+`@Bot imageaccess @member #channel 10m`
+`@Bot revokeimage @member #channel`
+
+**AI**
+Mention the bot and ask a question.
+
+Slash commands are also available using `/`.
+"""
+
+
+@bot.command(name="help")
+@prefix_authorized()
+async def help_command(ctx):
+    await ctx.reply(HELP_TEXT, mention_author=False)
+    await public_log(
+        ctx.guild,
+        f"📖 **Help command used** by {ctx.author.mention}"
+    )
+
+
+# ==================================================
+# PREFIX MODERATION COMMANDS
+# ==================================================
+
+@bot.command(name="clean")
+@prefix_authorized()
+async def clean(ctx, amount: int):
+    if amount < 1 or amount > 100:
+        return await ctx.reply("Use a number from 1 to 100.")
+
+    deleted = await ctx.channel.purge(limit=amount + 1)
+    count = max(0, len(deleted) - 1)
+
+    await public_log(
+        ctx.guild,
+        f"🧹 **Clean command**\n"
+        f"Moderator: {ctx.author.mention}\n"
+        f"Channel: {ctx.channel.mention}\n"
+        f"Deleted: **{count} messages**"
+    )
+
+
+@bot.command(name="kick")
+@prefix_authorized()
+async def kick(ctx, member: discord.Member, *, reason="No reason provided"):
+    if not await bot_can_manage(member):
+        return await ctx.reply("❌ I cannot manage that member.")
+
+    await member.kick(reason=reason)
+
+    await public_log(
+        ctx.guild,
+        f"👢 **Member kicked**\n"
+        f"Moderator: {ctx.author.mention}\n"
         f"Member: {member.mention}\n"
         f"Reason: {reason}"
     )
 
-    try:
-        await member.send(
-            f"You received warning {count}/4 in {guild.name}.\n"
-            f"Reason: {reason}"
-        )
-    except discord.HTTPException:
-        pass
-
-    if count >= 4:
-        try:
-            await member.timeout(
-                timedelta(hours=24),
-                reason="Reached 4 moderation warnings"
-            )
-            await public_log(
-                guild,
-                f"⏳ **24-HOUR TIMEOUT**\n"
-                f"Member: {member.mention}\n"
-                f"Reason: Reached 4 warnings."
-            )
-        except discord.Forbidden:
-            await public_log(
-                guild,
-                "⚠️ Could not timeout the member. Check bot permissions."
-            )
+    await ctx.reply(f"✅ Kicked {member}.")
 
 
-# ==========================================
-# BOT START
-# ==========================================
-
-@bot.event
-async def on_ready():
-    setup_db()
-
-    try:
-        synced = await bot.tree.sync()
-        print(f"Synced {len(synced)} slash commands.")
-    except Exception as e:
-        print("Slash sync error:", e)
-
-    print(f"Logged in as {bot.user}")
-    print("SZ Agent is online!")
-
-
-# ==========================================
-# AUTOMATIC MODERATION
-# ==========================================
-
-@bot.event
-async def on_message(message):
-
-    if message.author.bot or not message.guild:
-        return
-
-    # Owner can send links and prohibited words.
-    owner = message.author.id == message.guild.owner_id
-
-    if not owner:
-
-        # Block links
-        if URL_PATTERN.search(message.content):
-            try:
-                await message.delete()
-                await warning(message.author, "Unauthorized link sharing")
-            except discord.Forbidden:
-                pass
-            return
-
-        # Block configured bad words
-        content = message.content.lower()
-        found_bad_word = any(
-            re.search(
-                r"(?<!\w)" + re.escape(word) + r"(?!\w)",
-                content
-            )
-            for word in BAD_WORDS
-        )
-
-        if found_bad_word:
-            try:
-                await message.delete()
-                await warning(message.author, "Prohibited language")
-            except discord.Forbidden:
-                pass
-            return
-
-        # Anti-spam: 3 messages in 8 seconds
-        key = (message.guild.id, message.author.id)
-        now = time.monotonic()
-        queue = spam_messages[key]
-
-        while queue and now - queue[0][0] > 8:
-            queue.popleft()
-
-        queue.append((now, message))
-
-        if len(queue) >= 3:
-            to_delete = list(queue)
-            queue.clear()
-
-            for _, msg in to_delete:
-                try:
-                    await msg.delete()
-                except discord.HTTPException:
-                    pass
-
-            await warning(message.author, "Repeated spam messages")
-            return
-
-    # Mention commands
-    await bot.process_commands(message)
-
-    # AI mention handling
-    if bot.user in message.mentions and ai:
-        command_words = (
-            "clean", "clear", "kick", "ban", "timeout",
-            "untimeout", "warnings", "secondchance",
-            "announce", "imageaccess", "revokeimage", "help"
-        )
-
-        text = re.sub(r"<@!?\d+>", "", message.content).strip()
-        first_word = text.split()[0].lower() if text else ""
-
-        if first_word in command_words:
-            return
-
-        await answer_ai(message, text)
-
-
-# ==========================================
-# AI ASSISTANT
-# ==========================================
-
-async def answer_ai(message, question):
-
-    if not question:
-        await message.reply("Hello! Ask me anything about our server. 💜")
-        return
-
-    normalized = " ".join(question.lower().split())
-    key = (message.guild.id, message.author.id)
-    previous = last_questions.get(key)
-
-    if previous and previous[0] == normalized and time.time() - previous[1] < 300:
-        await message.reply(
-            "Boss, nasagot ko na iyan kanina. 😂 "
-            "Balikan mo muna ang previous answer ko!"
-        )
-        return
-
-    last_questions[key] = (normalized, time.time())
-
-    channels = [
-        f"#{channel.name}"
-        for channel in message.guild.text_channels
-    ]
-
-    server_info = ", ".join(channels)
-
-    prompt = f"""
-You are SZ Agent, a helpful Discord community assistant.
-
-Answer in the language the member uses.
-You can guide members around their Discord server.
-
-Actual server text channels:
-{server_info}
-
-Never invent a channel name.
-If you cannot identify the correct channel, tell the member to ask the server owner.
-Give clear, friendly, useful answers.
-Do not insult members for asking questions.
-"""
-
-    try:
-        async with message.channel.typing():
-            response = await asyncio.to_thread(
-                ai.responses.create,
-                model=AI_MODEL,
-                instructions=prompt,
-                input=question
-            )
-
-        answer = response.output_text or "Sorry, I couldn't generate an answer."
-        await message.reply(answer[:1900])
-
-    except Exception as e:
-        print("AI error:", e)
-        await message.reply("Sorry, the AI is temporarily unavailable.")
-
-
-# ==========================================
-# MENTION COMMANDS - OWNER ONLY
-# ==========================================
-
-@bot.command()
-async def help(ctx):
-    if not ctx.guild:
-        return
-
-    embed = discord.Embed(
-        title="💜 SZ Agent Commands",
-        description="Owner-only moderation commands.",
-        color=discord.Color.purple()
-    )
-
-    embed.add_field(
-        name="Cleaning",
-        value="@SZ Agent clean 10",
-        inline=False
-    )
-    embed.add_field(
-        name="Kick",
-        value="@SZ Agent kick @member reason",
-        inline=False
-    )
-    embed.add_field(
-        name="Ban",
-        value="@SZ Agent ban @member reason",
-        inline=False
-    )
-    embed.add_field(
-        name="Timeout",
-        value="@SZ Agent timeout @member 1d",
-        inline=False
-    )
-    embed.add_field(
-        name="Remove timeout",
-        value="@SZ Agent untimeout @member",
-        inline=False
-    )
-    embed.add_field(
-        name="Warnings",
-        value="@SZ Agent warnings @member",
-        inline=False
-    )
-    embed.add_field(
-        name="Second Chance",
-        value="@SZ Agent second chance @member",
-        inline=False
-    )
-    embed.add_field(
-        name="Image Access",
-        value="@SZ Agent imageaccess @member 10m",
-        inline=False
-    )
-    embed.add_field(
-        name="AI Assistant",
-        value="@SZ Agent your question",
-        inline=False
-    )
-
-    await ctx.send(embed=embed)
-
-
-@bot.command()
-async def clean(ctx, amount: int = 10):
-    if not is_owner(ctx):
-        return await ctx.reply("❌ Owner only.")
-
-    amount = max(1, min(amount, 100))
-    deleted = await ctx.channel.purge(limit=amount + 1)
-
-    await ctx.send(
-        f"🧹 **Chat Cleaned!**\n"
-        f"Cleaned by: {ctx.author.mention}\n"
-        f"Messages removed: {len(deleted) - 1}",
-        delete_after=10
-    )
-
-    await public_log(
-        ctx.guild,
-        f"🧹 {ctx.author.mention} cleaned {len(deleted)-1} messages."
-    )
-
-
-@bot.command()
-async def kick(ctx, member: discord.Member, *, reason="No reason given"):
-    if not is_owner(ctx):
-        return await ctx.reply("❌ Owner only.")
-
-    if member.id == ctx.guild.owner_id or member.top_role >= ctx.author.top_role:
-        return await ctx.reply("Cannot kick this member.")
-
-    await member.kick(reason=reason)
-    await public_log(ctx.guild, f"👢 {member} was kicked. Reason: {reason}")
-    await ctx.send(f"👢 Kicked **{member}**.")
-
-
-@bot.command()
-async def ban(ctx, member: discord.Member, *, reason="No reason given"):
-    if not is_owner(ctx):
-        return await ctx.reply("❌ Owner only.")
-
-    if member.id == ctx.guild.owner_id or member.top_role >= ctx.author.top_role:
-        return await ctx.reply("Cannot ban this member.")
+@bot.command(name="ban")
+@prefix_authorized()
+async def ban(ctx, member: discord.Member, *, reason="No reason provided"):
+    if not await bot_can_manage(member):
+        return await ctx.reply("❌ I cannot manage that member.")
 
     await member.ban(reason=reason)
-    await public_log(ctx.guild, f"🔨 {member} was banned. Reason: {reason}")
-    await ctx.send(f"🔨 Banned **{member}**.")
-
-
-@bot.command()
-async def timeout(ctx, member: discord.Member, duration="1d"):
-    if not is_owner(ctx):
-        return await ctx.reply("❌ Owner only.")
-
-    if member.id == ctx.guild.owner_id or member.top_role >= ctx.author.top_role:
-        return await ctx.reply("Cannot timeout this member.")
-
-    match = re.fullmatch(r"(\d+)(m|h|d)", duration.lower())
-    if not match:
-        return await ctx.reply("Use 10m, 2h, or 1d.")
-
-    amount = int(match.group(1))
-    unit = match.group(2)
-
-    seconds = amount * {"m": 60, "h": 3600, "d": 86400}[unit]
-
-    if seconds > 28 * 86400:
-        return await ctx.reply("Maximum timeout is 28 days.")
-
-    await member.timeout(timedelta(seconds=seconds))
-    await public_log(ctx.guild, f"⏳ {member.mention} timed out for {duration}.")
-    await ctx.send(f"⏳ Timed out {member.mention} for {duration}.")
-
-
-@bot.command()
-async def untimeout(ctx, member: discord.Member):
-    if not is_owner(ctx):
-        return await ctx.reply("❌ Owner only.")
-
-    await member.timeout(None, reason="Owner removed timeout")
-    await public_log(ctx.guild, f"🔓 Timeout removed for {member.mention}.")
-    await ctx.send(f"🔓 Timeout removed for {member.mention}.")
-
-
-@bot.command()
-async def warnings(ctx, member: discord.Member):
-    if not is_owner(ctx):
-        return await ctx.reply("❌ Owner only.")
-
-    count = get_warnings(ctx.guild.id, member.id)
-    await ctx.send(f"⚠️ {member.mention} has **{count}/4 warnings**.")
-
-
-@bot.command()
-async def secondchance(ctx, member: discord.Member):
-    if not is_owner(ctx):
-        return await ctx.reply("❌ Owner only.")
-
-    set_warnings(ctx.guild.id, member.id, 0)
-    await member.timeout(None, reason="Second chance granted by owner")
 
     await public_log(
         ctx.guild,
-        f"💜 **SECOND CHANCE**\n"
+        f"🔨 **Member banned**\n"
+        f"Moderator: {ctx.author.mention}\n"
         f"Member: {member.mention}\n"
-        f"Warnings cleared and timeout removed.\n"
-        f"Granted by: {ctx.author.mention}"
+        f"Reason: {reason}"
     )
-    await ctx.send(f"💜 Second chance given to {member.mention}!")
+
+    await ctx.reply(f"✅ Banned {member}.")
 
 
-@bot.command()
-async def announce(ctx, channel: discord.TextChannel, *, message):
-    if not is_owner(ctx):
-        return await ctx.reply("❌ Owner only.")
+@bot.command(name="timeout")
+@prefix_authorized()
+async def timeout(ctx, member: discord.Member, duration: str, *, reason="No reason provided"):
+    if not await bot_can_manage(member):
+        return await ctx.reply("❌ I cannot manage that member.")
 
-    embed = discord.Embed(
-        title="📢 SERVER ANNOUNCEMENT",
-        description=message,
-        color=discord.Color.purple(),
-        timestamp=datetime.now(timezone.utc)
-    )
-    embed.set_footer(text=f"Posted by {ctx.author}")
+    match = re.fullmatch(r"(\d+)(s|m|h|d)", duration.lower())
 
-    await channel.send(embed=embed)
-    await ctx.send("✅ Announcement published!")
-
-
-# ==========================================
-# TEMPORARY IMAGE ACCESS
-# ==========================================
-
-def parse_duration(value):
-    match = re.fullmatch(r"(\d+)(m|h|d)", value.lower())
     if not match:
-        return None
+        return await ctx.reply("Use duration like `10m`, `2h`, or `1d`.")
 
-    amount = int(match.group(1))
+    number = int(match.group(1))
     unit = match.group(2)
-    seconds = amount * {"m": 60, "h": 3600, "d": 86400}[unit]
 
-    if seconds > 7 * 86400:
-        return None
+    seconds = number * {
+        "s": 1,
+        "m": 60,
+        "h": 3600,
+        "d": 86400
+    }[unit]
 
-    return seconds
+    if seconds < 1 or seconds > 28 * 86400:
+        return await ctx.reply("Duration must be between 1 second and 28 days.")
+
+    await member.timeout(
+        timedelta(seconds=seconds),
+        reason=reason
+    )
+
+    await public_log(
+        ctx.guild,
+        f"⏳ **Member timed out**\n"
+        f"Moderator: {ctx.author.mention}\n"
+        f"Member: {member.mention}\n"
+        f"Duration: {duration}\n"
+        f"Reason: {reason}"
+    )
+
+    await ctx.reply(f"✅ Timed out {member} for {duration}.")
 
 
-async def restore_image_access(guild_id, channel_id, user_id):
-    con = sqlite3.connect(DB)
-    row = con.execute(
-        """SELECT expires FROM image_access
-        WHERE guild_id=? AND channel_id=? AND user_id=?""",
-        (guild_id, channel_id, user_id)
-    ).fetchone()
-    con.close()
+@bot.command(name="untimeout")
+@prefix_authorized()
+async def untimeout(ctx, member: discord.Member):
+    if not await bot_can_manage(member):
+        return await ctx.reply("❌ I cannot manage that member.")
 
-    if not row:
-        return
+    await member.timeout(None, reason="Timeout removed by Script Zone")
 
-    wait = max(0, row[0] - int(time.time()))
-    await asyncio.sleep(wait)
+    await public_log(
+        ctx.guild,
+        f"🔓 **Timeout removed**\n"
+        f"Moderator: {ctx.author.mention}\n"
+        f"Member: {member.mention}"
+    )
 
-    guild = bot.get_guild(guild_id)
-    if not guild:
-        return
+    await ctx.reply(f"✅ Timeout removed for {member}.")
 
-    channel = guild.get_channel(channel_id)
-    member = guild.get_member(user_id)
 
-    if channel and member:
-        overwrite = channel.overwrites_for(member)
-        overwrite.attach_files = False
+@bot.command(name="warnings")
+@prefix_authorized()
+async def warnings(ctx, member: discord.Member):
+    count = get_warnings(ctx.guild.id, member.id)
+
+    await ctx.reply(f"⚠️ {member.mention} has **{count}/4** warnings.")
+
+    await public_log(
+        ctx.guild,
+        f"📋 **Warnings checked**\n"
+        f"Moderator: {ctx.author.mention}\n"
+        f"Member: {member.mention}\n"
+        f"Warnings: **{count}/4**"
+    )
+
+
+@bot.command(name="secondchance")
+@prefix_authorized()
+async def secondchance(ctx, member: discord.Member):
+    clear_warnings(ctx.guild.id, member.id)
+
+    if await bot_can_manage(member):
         try:
-            await channel.set_permissions(member, overwrite=overwrite)
+            await member.timeout(None, reason="Second chance")
         except discord.HTTPException:
             pass
 
-    con = sqlite3.connect(DB)
-    con.execute(
-        "DELETE FROM image_access WHERE guild_id=? AND channel_id=? AND user_id=?",
-        (guild_id, channel_id, user_id)
+    await public_log(
+        ctx.guild,
+        f"💜 **Second chance granted**\n"
+        f"Moderator: {ctx.author.mention}\n"
+        f"Member: {member.mention}\n"
+        f"Warnings reset to zero."
     )
-    con.commit()
-    con.close()
+
+    await ctx.reply(f"💜 Second chance granted to {member}.")
 
 
-@bot.command()
-async def imageaccess(ctx, member: discord.Member, duration="10m"):
-    if not is_owner(ctx):
-        return await ctx.reply("❌ Owner only.")
-
-    seconds = parse_duration(duration)
-    if seconds is None:
-        return await ctx.reply("Use 10m, 1h, or 1d. Maximum 7 days.")
-
-    overwrite = ctx.channel.overwrites_for(member)
-    overwrite.attach_files = True
-    await ctx.channel.set_permissions(member, overwrite=overwrite)
-
-    con = sqlite3.connect(DB)
-    con.execute(
-        """INSERT OR REPLACE INTO image_access
-        (guild_id, channel_id, user_id, expires)
-        VALUES (?, ?, ?, ?)""",
-        (ctx.guild.id, ctx.channel.id, member.id, int(time.time()) + seconds)
-    )
-    con.commit()
-    con.close()
-
-    asyncio.create_task(
-        restore_image_access(ctx.guild.id, ctx.channel.id, member.id)
+@bot.command(name="announce")
+@prefix_authorized()
+async def announce(ctx, *, text):
+    await ctx.channel.send(
+        f"📢 **ANNOUNCEMENT**\n{text}",
+        allowed_mentions=discord.AllowedMentions.none()
     )
 
     await public_log(
         ctx.guild,
-        f"🖼️ {member.mention} received temporary image access "
-        f"for {duration} in {ctx.channel.mention}."
+        f"📢 **Announcement sent**\n"
+        f"Moderator: {ctx.author.mention}\n"
+        f"Channel: {ctx.channel.mention}"
     )
-    await ctx.send(f"🖼️ Image access granted to {member.mention} for {duration}.")
 
 
-@bot.command()
-async def revokeimage(ctx, member: discord.Member):
-    if not is_owner(ctx):
-        return await ctx.reply("❌ Owner only.")
+# ==================================================
+# ROLE COMMANDS
+# ==================================================
 
-    overwrite = ctx.channel.overwrites_for(member)
-    overwrite.attach_files = False
-    await ctx.channel.set_permissions(member, overwrite=overwrite)
+@bot.command(name="giverole")
+@prefix_authorized()
+async def giverole(ctx, member: discord.Member, role: discord.Role):
+    if not await check_role(role, ctx.guild):
+        return await ctx.reply("❌ I cannot assign that role.")
 
-    con = sqlite3.connect(DB)
-    con.execute(
-        "DELETE FROM image_access WHERE guild_id=? AND channel_id=? AND user_id=?",
-        (ctx.guild.id, ctx.channel.id, member.id)
+    await member.add_roles(role, reason="Script Zone role command")
+
+    await public_log(
+        ctx.guild,
+        f"🎭 **Role added**\n"
+        f"Moderator: {ctx.author.mention}\n"
+        f"Member: {member.mention}\n"
+        f"Role: {role.mention}"
     )
-    con.commit()
-    con.close()
 
-    await public_log(ctx.guild, f"🖼️ Image access revoked for {member.mention}.")
-    await ctx.send(f"Image access revoked for {member.mention}.")
+    await ctx.reply(f"✅ Added {role.mention} to {member.mention}.")
 
 
-# ==========================================
-# SLASH COMMANDS - OWNER ONLY
-# ==========================================
+@bot.command(name="removerole")
+@prefix_authorized()
+async def removerole(ctx, member: discord.Member, role: discord.Role):
+    if not await check_role(role, ctx.guild):
+        return await ctx.reply("❌ I cannot remove that role.")
 
-@bot.tree.command(name="clean", description="Clean messages")
-@app_commands.describe(amount="Number of messages to remove")
-async def slash_clean(interaction: discord.Interaction, amount: int = 10):
-    if not await owner_slash(interaction):
-        return await interaction.response.send_message("Owner only.", ephemeral=True)
+    await member.remove_roles(role, reason="Script Zone role command")
 
-    amount = max(1, min(amount, 100))
+    await public_log(
+        ctx.guild,
+        f"🎭 **Role removed**\n"
+        f"Moderator: {ctx.author.mention}\n"
+        f"Member: {member.mention}\n"
+        f"Role: {role.mention}"
+    )
+
+    await ctx.reply(f"✅ Removed {role.mention} from {member.mention}.")
+
+
+@bot.command(name="roles")
+@prefix_authorized()
+async def roles(ctx, member: discord.Member):
+    role_list = [
+        role.mention
+        for role in member.roles
+        if role != ctx.guild.default_role
+    ]
+
+    result = ", ".join(role_list) if role_list else "No roles."
+
+    await ctx.reply(
+        f"🎭 Roles of {member.mention}:\n{result}",
+        allowed_mentions=discord.AllowedMentions.none()
+    )
+
+    await public_log(
+        ctx.guild,
+        f"🎭 **Member roles viewed**\n"
+        f"Moderator: {ctx.author.mention}\n"
+        f"Member: {member.mention}"
+    )
+
+
+# ==================================================
+# TEMPORARY IMAGE ACCESS
+# ==================================================
+
+@bot.command(name="imageaccess")
+@prefix_authorized()
+async def imageaccess(ctx, member: discord.Member, channel: discord.TextChannel, duration: str):
+    match = re.fullmatch(r"(\d+)(m|h|d)", duration.lower())
+
+    if not match:
+        return await ctx.reply("Use duration like `10m`, `2h`, or `1d`.")
+
+    number = int(match.group(1))
+    seconds = number * {
+        "m": 60,
+        "h": 3600,
+        "d": 86400
+    }[match.group(2)]
+
+    if seconds < 60 or seconds > 7 * 86400:
+        return await ctx.reply("Duration must be from 1 minute to 7 days.")
+
+    overwrite = channel.overwrites_for(member)
+
+    with db_connect() as con:
+        existing = con.execute("""
+            SELECT original_attach FROM image_access
+            WHERE guild_id=? AND channel_id=? AND user_id=?
+        """, (ctx.guild.id, channel.id, member.id)).fetchone()
+
+        original = (
+            existing[0]
+            if existing
+            else original_permission_text(overwrite.attach_files)
+        )
+
+        overwrite.attach_files = True
+        await channel.set_permissions(
+            member,
+            overwrite=overwrite,
+            reason="Temporary image access"
+        )
+
+        con.execute("""
+            INSERT OR REPLACE INTO image_access
+            (guild_id, channel_id, user_id, expires, original_attach)
+            VALUES (?, ?, ?, ?, ?)
+        """, (
+            ctx.guild.id,
+            channel.id,
+            member.id,
+            time.time() + seconds,
+            original
+        ))
+
+    await public_log(
+        ctx.guild,
+        f"🖼️ **Temporary image access granted**\n"
+        f"Moderator: {ctx.author.mention}\n"
+        f"Member: {member.mention}\n"
+        f"Channel: {channel.mention}\n"
+        f"Duration: {duration}"
+    )
+
+    await ctx.reply(f"✅ Image access granted to {member.mention} in {channel.mention}.")
+
+
+@bot.command(name="revokeimage")
+@prefix_authorized()
+async def revokeimage(ctx, member: discord.Member, channel: discord.TextChannel):
+    restored = await restore_image_access(ctx.guild, channel, member)
+
+    if restored:
+        await ctx.reply("✅ Image access revoked and previous permission restored.")
+    else:
+        await ctx.reply("❌ No temporary image access record found.")
+
+
+# ==================================================
+# SLASH COMMANDS
+# ==================================================
+
+@bot.tree.command(name="clean", description="Delete messages")
+@app_commands.describe(amount="Number of messages to delete")
+@slash_authorized()
+async def slash_clean(interaction: discord.Interaction, amount: app_commands.Range[int, 1, 100]):
     await interaction.response.defer(ephemeral=True)
+
     deleted = await interaction.channel.purge(limit=amount)
 
-    await interaction.followup.send(f"🧹 Removed {len(deleted)} messages.")
-    await public_log(interaction.guild, f"🧹 {interaction.user.mention} cleaned {len(deleted)} messages.")
+    await public_log(
+        interaction.guild,
+        f"🧹 **Clean command**\n"
+        f"Moderator: {interaction.user.mention}\n"
+        f"Channel: {interaction.channel.mention}\n"
+        f"Deleted: **{len(deleted)} messages**"
+    )
+
+    await interaction.followup.send(
+        f"✅ Deleted {len(deleted)} messages.",
+        ephemeral=True
+    )
 
 
 @bot.tree.command(name="kick", description="Kick a member")
-async def slash_kick(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason given"):
-    if not await owner_slash(interaction):
-        return await interaction.response.send_message("Owner only.", ephemeral=True)
-
-    if member.id == interaction.guild.owner_id or member.top_role >= interaction.user.top_role:
-        return await interaction.response.send_message("Cannot kick this member.", ephemeral=True)
+@slash_authorized()
+async def slash_kick(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason provided"):
+    if not await bot_can_manage(member):
+        return await interaction.response.send_message("❌ I cannot manage that member.", ephemeral=True)
 
     await member.kick(reason=reason)
-    await interaction.response.send_message(f"👢 Kicked {member}.")
-    await public_log(interaction.guild, f"👢 {member} kicked. Reason: {reason}")
+
+    await public_log(
+        interaction.guild,
+        f"👢 **Member kicked**\nModerator: {interaction.user.mention}\nMember: {member.mention}\nReason: {reason}"
+    )
+
+    await interaction.response.send_message(f"✅ Kicked {member}.", ephemeral=True)
 
 
 @bot.tree.command(name="ban", description="Ban a member")
-async def slash_ban(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason given"):
-    if not await owner_slash(interaction):
-        return await interaction.response.send_message("Owner only.", ephemeral=True)
-
-    if member.id == interaction.guild.owner_id or member.top_role >= interaction.user.top_role:
-        return await interaction.response.send_message("Cannot ban this member.", ephemeral=True)
+@slash_authorized()
+async def slash_ban(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason provided"):
+    if not await bot_can_manage(member):
+        return await interaction.response.send_message("❌ I cannot manage that member.", ephemeral=True)
 
     await member.ban(reason=reason)
-    await interaction.response.send_message(f"🔨 Banned {member}.")
-    await public_log(interaction.guild, f"🔨 {member} banned. Reason: {reason}")
+
+    await public_log(
+        interaction.guild,
+        f"🔨 **Member banned**\nModerator: {interaction.user.mention}\nMember: {member.mention}\nReason: {reason}"
+    )
+
+    await interaction.response.send_message(f"✅ Banned {member}.", ephemeral=True)
 
 
 @bot.tree.command(name="timeout", description="Timeout a member")
-async def slash_timeout(interaction: discord.Interaction, member: discord.Member, duration: str = "1d"):
-    if not await owner_slash(interaction):
-        return await interaction.response.send_message("Owner only.", ephemeral=True)
+@slash_authorized()
+async def slash_timeout(interaction: discord.Interaction, member: discord.Member, duration: str, reason: str = "No reason provided"):
+    if not await bot_can_manage(member):
+        return await interaction.response.send_message("❌ I cannot manage that member.", ephemeral=True)
 
-    match = re.fullmatch(r"(\d+)(m|h|d)", duration.lower())
+    match = re.fullmatch(r"(\d+)(s|m|h|d)", duration.lower())
+
     if not match:
-        return await interaction.response.send_message("Use 10m, 2h, or 1d.", ephemeral=True)
+        return await interaction.response.send_message("Use `10m`, `2h`, or `1d`.", ephemeral=True)
 
-    seconds = int(match.group(1)) * {"m": 60, "h": 3600, "d": 86400}[match.group(2)]
-    if seconds > 28 * 86400:
-        return await interaction.response.send_message("Maximum 28 days.", ephemeral=True)
+    number = int(match.group(1))
+    seconds = number * {
+        "s": 1,
+        "m": 60,
+        "h": 3600,
+        "d": 86400
+    }[match.group(2)]
 
-    await member.timeout(timedelta(seconds=seconds))
-    await interaction.response.send_message(f"⏳ Timed out {member.mention}.")
-    await public_log(interaction.guild, f"⏳ {member.mention} timed out for {duration}.")
+    if seconds < 1 or seconds > 28 * 86400:
+        return await interaction.response.send_message("Maximum duration is 28 days.", ephemeral=True)
+
+    await member.timeout(timedelta(seconds=seconds), reason=reason)
+
+    await public_log(
+        interaction.guild,
+        f"⏳ **Member timed out**\nModerator: {interaction.user.mention}\nMember: {member.mention}\nDuration: {duration}\nReason: {reason}"
+    )
+
+    await interaction.response.send_message(f"✅ Timeout applied to {member}.", ephemeral=True)
+
+
+@bot.tree.command(name="untimeout", description="Remove a member timeout")
+@slash_authorized()
+async def slash_untimeout(interaction: discord.Interaction, member: discord.Member):
+    if not await bot_can_manage(member):
+        return await interaction.response.send_message("❌ I cannot manage that member.", ephemeral=True)
+
+    await member.timeout(None, reason="Timeout removed by Script Zone")
+
+    await public_log(
+        interaction.guild,
+        f"🔓 **Timeout removed**\nModerator: {interaction.user.mention}\nMember: {member.mention}"
+    )
+
+    await interaction.response.send_message("✅ Timeout removed.", ephemeral=True)
 
 
 @bot.tree.command(name="warnings", description="Check member warnings")
+@slash_authorized()
 async def slash_warnings(interaction: discord.Interaction, member: discord.Member):
-    if not await owner_slash(interaction):
-        return await interaction.response.send_message("Owner only.", ephemeral=True)
-
     count = get_warnings(interaction.guild.id, member.id)
-    await interaction.response.send_message(f"{member.mention}: {count}/4 warnings.")
 
-
-@bot.tree.command(name="secondchance", description="Clear warnings and remove timeout")
-async def slash_secondchance(interaction: discord.Interaction, member: discord.Member):
-    if not await owner_slash(interaction):
-        return await interaction.response.send_message("Owner only.", ephemeral=True)
-
-    set_warnings(interaction.guild.id, member.id, 0)
-    await member.timeout(None, reason="Second chance by owner")
-    await interaction.response.send_message(f"💜 Second chance granted to {member.mention}!")
-    await public_log(interaction.guild, f"💜 Second chance granted to {member.mention}.")
-
-
-@bot.tree.command(name="announce", description="Send a server announcement")
-async def slash_announce(
-    interaction: discord.Interaction,
-    channel: discord.TextChannel,
-    title: str,
-    message: str
-):
-    if not await owner_slash(interaction):
-        return await interaction.response.send_message("Owner only.", ephemeral=True)
-
-    embed = discord.Embed(
-        title=title,
-        description=message,
-        color=discord.Color.purple()
+    await public_log(
+        interaction.guild,
+        f"📋 **Warnings checked**\nModerator: {interaction.user.mention}\nMember: {member.mention}\nWarnings: **{count}/4**"
     )
-    embed.set_footer(text=f"Posted by {interaction.user}")
 
-    await channel.send(embed=embed)
-    await interaction.response.send_message("📢 Announcement published!")
+    await interaction.response.send_message(
+        f"⚠️ {member.mention} has {count}/4 warnings.",
+        ephemeral=True
+    )
 
 
-@bot.tree.command(name="imageaccess", description="Give temporary image permission")
+@bot.tree.command(name="secondchance", description="Reset warnings and remove timeout")
+@slash_authorized()
+async def slash_secondchance(interaction: discord.Interaction, member: discord.Member):
+    clear_warnings(interaction.guild.id, member.id)
+
+    if await bot_can_manage(member):
+        try:
+            await member.timeout(None, reason="Second chance")
+        except discord.HTTPException:
+            pass
+
+    await public_log(
+        interaction.guild,
+        f"💜 **Second chance granted**\nModerator: {interaction.user.mention}\nMember: {member.mention}\nWarnings reset."
+    )
+
+    await interaction.response.send_message("💜 Second chance granted.", ephemeral=True)
+
+
+@bot.tree.command(name="announce", description="Send an announcement")
+@slash_authorized()
+async def slash_announce(interaction: discord.Interaction, message: str):
+    await interaction.channel.send(
+        f"📢 **ANNOUNCEMENT**\n{message}",
+        allowed_mentions=discord.AllowedMentions.none()
+    )
+
+    await public_log(
+        interaction.guild,
+        f"📢 **Announcement sent**\nModerator: {interaction.user.mention}\nChannel: {interaction.channel.mention}"
+    )
+
+    await interaction.response.send_message("✅ Announcement sent.", ephemeral=True)
+
+
+@bot.tree.command(name="giverole", description="Give a role to a member")
+@slash_authorized()
+async def slash_giverole(interaction: discord.Interaction, member: discord.Member, role: discord.Role):
+    if not await check_role(role, interaction.guild):
+        return await interaction.response.send_message("❌ I cannot assign that role.", ephemeral=True)
+
+    await member.add_roles(role, reason="Script Zone role command")
+
+    await public_log(
+        interaction.guild,
+        f"🎭 **Role added**\nModerator: {interaction.user.mention}\nMember: {member.mention}\nRole: {role.mention}"
+    )
+
+    await interaction.response.send_message("✅ Role added.", ephemeral=True)
+
+
+@bot.tree.command(name="removerole", description="Remove a role from a member")
+@slash_authorized()
+async def slash_removerole(interaction: discord.Interaction, member: discord.Member, role: discord.Role):
+    if not await check_role(role, interaction.guild):
+        return await interaction.response.send_message("❌ I cannot remove that role.", ephemeral=True)
+
+    await member.remove_roles(role, reason="Script Zone role command")
+
+    await public_log(
+        interaction.guild,
+        f"🎭 **Role removed**\nModerator: {interaction.user.mention}\nMember: {member.mention}\nRole: {role.mention}"
+    )
+
+    await interaction.response.send_message("✅ Role removed.", ephemeral=True)
+
+
+@bot.tree.command(name="roles", description="View a member's roles")
+@slash_authorized()
+async def slash_roles(interaction: discord.Interaction, member: discord.Member):
+    role_list = [
+        role.mention for role in member.roles
+        if role != interaction.guild.default_role
+    ]
+
+    result = ", ".join(role_list) if role_list else "No roles."
+
+    await public_log(
+        interaction.guild,
+        f"🎭 **Member roles viewed**\nModerator: {interaction.user.mention}\nMember: {member.mention}"
+    )
+
+    await interaction.response.send_message(
+        f"Roles of {member.mention}:\n{result}",
+        ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none()
+    )
+
+
+@bot.tree.command(name="imageaccess", description="Give temporary image access")
+@slash_authorized()
 async def slash_imageaccess(
     interaction: discord.Interaction,
     member: discord.Member,
-    duration: str = "10m"
+    channel: discord.TextChannel,
+    duration: str
 ):
-    if not await owner_slash(interaction):
-        return await interaction.response.send_message("Owner only.", ephemeral=True)
+    match = re.fullmatch(r"(\d+)(m|h|d)", duration.lower())
 
-    seconds = parse_duration(duration)
-    if seconds is None:
-        return await interaction.response.send_message("Use 10m, 1h, or 1d.", ephemeral=True)
+    if not match:
+        return await interaction.response.send_message("Use `10m`, `2h`, or `1d`.", ephemeral=True)
 
-    channel = interaction.channel
+    number = int(match.group(1))
+    seconds = number * {
+        "m": 60,
+        "h": 3600,
+        "d": 86400
+    }[match.group(2)]
+
+    if seconds < 60 or seconds > 7 * 86400:
+        return await interaction.response.send_message("Duration must be from 1 minute to 7 days.", ephemeral=True)
+
     overwrite = channel.overwrites_for(member)
-    overwrite.attach_files = True
-    await channel.set_permissions(member, overwrite=overwrite)
 
-    con = sqlite3.connect(DB)
-    con.execute(
-        "INSERT OR REPLACE INTO image_access VALUES (?, ?, ?, ?)",
-        (interaction.guild.id, channel.id, member.id, int(time.time()) + seconds)
-    )
-    con.commit()
-    con.close()
+    with db_connect() as con:
+        existing = con.execute("""
+            SELECT original_attach FROM image_access
+            WHERE guild_id=? AND channel_id=? AND user_id=?
+        """, (interaction.guild.id, channel.id, member.id)).fetchone()
 
-    asyncio.create_task(
-        restore_image_access(interaction.guild.id, channel.id, member.id)
-    )
-
-    await interaction.response.send_message(f"🖼️ Image access granted to {member.mention} for {duration}.")
-    await public_log(interaction.guild, f"🖼️ Image access granted to {member.mention} for {duration}.")
-
-
-# ==========================================
-# RESTART RECOVERY
-# ==========================================
-
-@bot.event
-async def setup_hook():
-    setup_db()
-
-    con = sqlite3.connect(DB)
-    rows = con.execute(
-        "SELECT guild_id, channel_id, user_id FROM image_access"
-    ).fetchall()
-    con.close()
-
-    for guild_id, channel_id, user_id in rows:
-        asyncio.create_task(
-            restore_image_access(guild_id, channel_id, user_id)
+        original = (
+            existing[0]
+            if existing
+            else original_permission_text(overwrite.attach_files)
         )
 
+        overwrite.attach_files = True
 
-# ==========================================
-# RUN
-# ==========================================
+        await channel.set_permissions(
+            member,
+            overwrite=overwrite,
+            reason="Temporary image access"
+        )
+
+        con.execute("""
+            INSERT OR REPLACE INTO image_access
+            (guild_id, channel_id, user_id, expires, original_attach)
+            VALUES (?, ?, ?, ?, ?)
+        """, (
+            interaction.guild.id,
+            channel.id,
+            member.id,
+            time.time() + seconds,
+            original
+        ))
+
+    await public_log(
+        interaction.guild,
+        f"🖼️ **Temporary image access granted**\nModerator: {interaction.user.mention}\nMember: {member.mention}\nChannel: {channel.mention}\nDuration: {duration}"
+    )
+
+    await interaction.response.send_message("✅ Temporary image access granted.", ephemeral=True)
+
+
+@bot.tree.command(name="revokeimage", description="Revoke temporary image access")
+@slash_authorized()
+async def slash_revokeimage(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    channel: discord.TextChannel
+):
+    restored = await restore_image_access(
+        interaction.guild,
+        channel,
+        member
+    )
+
+    if restored:
+        await interaction.response.send_message("✅ Image access revoked.", ephemeral=True)
+    else:
+        await interaction.response.send_message("❌ No temporary image access record found.", ephemeral=True)
+
+
+# ==================================================
+# ERROR HANDLING
+# ==================================================
+
+@bot.event
+async def on_command_error(ctx, error):
+    if isinstance(error, commands.CheckFailure):
+        return
+
+    if isinstance(error, commands.MissingRequiredArgument):
+        return await ctx.reply("❌ Missing command information. Use `@Bot help`.")
+
+    if isinstance(error, commands.MemberNotFound):
+        return await ctx.reply("❌ Member not found.")
+
+    if isinstance(error, commands.RoleNotFound):
+        return await ctx.reply("❌ Role not found.")
+
+    if isinstance(error, commands.BadArgument):
+        return await ctx.reply("❌ Invalid command information.")
+
+    if isinstance(error, commands.CommandNotFound):
+        return
+
+    print("Command error:", error)
+
+    await public_log(
+        ctx.guild,
+        f"❌ **Command error**\n"
+        f"User: {ctx.author.mention}\n"
+        f"Command: `{ctx.command}`"
+    )
+
+    await ctx.reply("❌ Something went wrong. Check the bot permissions.")
+
+
+@bot.tree.error
+async def on_app_command_error(interaction, error):
+    if isinstance(error, app_commands.CheckFailure):
+        message = "❌ Script Zone account only."
+
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+
+        return
+
+    print("Slash command error:", error)
+
+    message = "❌ Something went wrong. Check the bot permissions."
+
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+    except discord.HTTPException:
+        pass
+
+
+# ==================================================
+# START BOT
+# ==================================================
 
 bot.run(TOKEN)
