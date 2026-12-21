@@ -1,614 +1,807 @@
+
 import os
 import re
 import time
 import sqlite3
-import unicodedata
-from collections import defaultdict, deque
-from datetime import timedelta
-
+import asyncio
 import discord
-from discord.ext import commands
+
+from datetime import timedelta, datetime, timezone
+from collections import defaultdict, deque
+from discord.ext import commands, tasks
 from discord import app_commands
+from openai import OpenAI
+
+# ==========================================
+# CONFIGURATION
+# ==========================================
 
 TOKEN = os.getenv("DISCORD_TOKEN")
+OPENAI_KEY = os.getenv("OPENAI_API_KEY")
+AI_MODEL = os.getenv("AI_MODEL", "gpt-4.1-mini")
+
 if not TOKEN:
-    raise RuntimeError("DISCORD_TOKEN is missing from Railway Variables.")
+    raise RuntimeError("DISCORD_TOKEN is missing!")
+
+ai = OpenAI(api_key=OPENAI_KEY) if OPENAI_KEY else None
 
 intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
 intents.guilds = True
 
-bot = commands.Bot(command_prefix="!", intents=intents)
-
-# ---------------- DATABASE ----------------
-
-DB = sqlite3.connect("warnings.db")
-DB.execute("""
-CREATE TABLE IF NOT EXISTS warnings (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    guild_id INTEGER NOT NULL,
-    user_id INTEGER NOT NULL,
-    moderator_id INTEGER NOT NULL,
-    reason TEXT NOT NULL,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+bot = commands.Bot(
+    command_prefix=commands.when_mentioned,
+    intents=intents,
+    help_command=None
 )
-""")
-DB.commit()
 
-def add_warning(guild_id, user_id, moderator_id, reason):
-    DB.execute(
-        "INSERT INTO warnings (guild_id, user_id, moderator_id, reason) VALUES (?, ?, ?, ?)",
-        (guild_id, user_id, moderator_id, reason)
-    )
-    DB.commit()
-    return get_warning_count(guild_id, user_id)
+DB = "sz_agent.sqlite3"
 
-def get_warning_count(guild_id, user_id):
-    row = DB.execute(
-        "SELECT COUNT(*) FROM warnings WHERE guild_id=? AND user_id=?",
+# Add your prohibited words here using commas
+BAD_WORDS = [
+    word.strip().lower()
+    for word in os.getenv("BAD_WORDS", "").split(",")
+    if word.strip()
+]
+
+# URL detection
+URL_PATTERN = re.compile(
+    r"(?i)(https?://|www\.|discord\.gg/|discord(?:app)?\.com/invite/|"
+    r"\b[a-z0-9-]+\.(?:com|net|org|gg|io|dev|app|xyz|ph|site|"
+    r"online|info|co|me|tv|link|cloud|github|pages)\b)"
+)
+
+spam_messages = defaultdict(lambda: deque())
+last_questions = {}
+
+# ==========================================
+# DATABASE
+# ==========================================
+
+def setup_db():
+    con = sqlite3.connect(DB)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS warnings (
+            guild_id INTEGER,
+            user_id INTEGER,
+            count INTEGER DEFAULT 0,
+            PRIMARY KEY (guild_id, user_id)
+        )
+    """)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS image_access (
+            guild_id INTEGER,
+            channel_id INTEGER,
+            user_id INTEGER,
+            expires INTEGER,
+            PRIMARY KEY (guild_id, channel_id, user_id)
+        )
+    """)
+    con.commit()
+    con.close()
+
+
+def get_warnings(guild_id, user_id):
+    con = sqlite3.connect(DB)
+    row = con.execute(
+        "SELECT count FROM warnings WHERE guild_id=? AND user_id=?",
         (guild_id, user_id)
     ).fetchone()
-    return row[0]
+    con.close()
+    return row[0] if row else 0
 
-def get_warning_reasons(guild_id, user_id):
-    return DB.execute(
-        "SELECT reason, created_at FROM warnings WHERE guild_id=? AND user_id=? ORDER BY id DESC LIMIT 8",
-        (guild_id, user_id)
-    ).fetchall()
 
-def clear_warnings(guild_id, user_id):
-    DB.execute("DELETE FROM warnings WHERE guild_id=? AND user_id=?", (guild_id, user_id))
-    DB.commit()
+def set_warnings(guild_id, user_id, count):
+    con = sqlite3.connect(DB)
+    con.execute("""
+        INSERT INTO warnings (guild_id, user_id, count)
+        VALUES (?, ?, ?)
+        ON CONFLICT(guild_id, user_id)
+        DO UPDATE SET count=excluded.count
+    """, (guild_id, user_id, count))
+    con.commit()
+    con.close()
 
-# ---------------- SETTINGS / FILTERS ----------------
 
-# Palawakin ang listahang ito kapag may bagong salitang kailangang i-filter.
-BAD_WORDS = [
-    "putangina", "putang ina", "tangina", "tang ina", "gago", "tanga",
-    "bobo", "ulol", "pakyu", "fuck", "fucking", "fuk", "fck", "shit",
-    "bullshit", "bitch", "asshole", "bastard", "motherfucker", "dumbass",
-    "stupid", "idiot", "nega", "piss off", "son of a bitch"
-]
+# ==========================================
+# PERMISSIONS
+# ==========================================
 
-PROMO_WORDS = [
-    "join my server", "join our server", "subscribe to my", "follow my",
-    "check out my server", "promote", "promotion", "advertise", "advertisement",
-    "use my code", "referral code", "discount code", "buy from me",
-    "visit my website", "follow me on", "add me on"
-]
-
-URL_RE = re.compile(
-    r"(https?://\S+|www\.\S+|discord\.gg/\S+|discord(?:app)?\.com/invite/\S+)",
-    re.IGNORECASE
-)
-
-# Cache ng magkakaparehong sunod-sunod na messages.
-spam_cache = defaultdict(lambda: deque(maxlen=3))
-# Para hindi magbigay ng maraming warning sa iisang spam burst.
-spam_warned_until = {}
-
-# Para maalala ang kamakailang tanong at maiwasan ang paulit-ulit na sagot.
-recent_questions = {}
-
-def normalize_text(value):
-    value = unicodedata.normalize("NFKC", value.lower())
-    value = re.sub(r"<@!?\\d+>", " ", value)
-    value = re.sub(r"[^a-z0-9]", "", value)
-    return value
-
-def contains_bad_word(content):
-    normalized = normalize_text(content)
-    for word in BAD_WORDS:
-        candidate = normalize_text(word)
-        if candidate and candidate in normalized:
-            return True
-    return False
-
-def is_owner(member):
-    return bool(member.guild and member.id == member.guild.owner_id)
-
-def is_moderator(member):
+def is_owner(ctx):
     return (
-        member.guild_permissions.administrator
-        or member.guild_permissions.manage_messages
-        or member.guild_permissions.moderate_members
+        ctx.guild is not None
+        and ctx.author.id == ctx.guild.owner_id
     )
 
-def can_manage_target(guild, actor, target):
-    if target.id == guild.owner_id or target.id == actor.id:
-        return False
-    if actor.id != guild.owner_id and target.top_role >= actor.top_role:
-        return False
-    if guild.me and target.top_role >= guild.me.top_role:
-        return False
-    return True
 
-async def send_warning_notice(message, reason):
-    count = add_warning(
-        message.guild.id, message.author.id,
-        bot.user.id if bot.user else 0, reason
+async def owner_slash(interaction: discord.Interaction):
+    return (
+        interaction.guild is not None
+        and interaction.user.id == interaction.guild.owner_id
     )
+
+
+async def public_log(guild, message):
+    channel = discord.utils.get(
+        guild.text_channels,
+        name="moderation-logs"
+    )
+
+    if channel:
+        try:
+            await channel.send(message)
+        except discord.HTTPException:
+            pass
+
+
+async def warning(member, reason):
+    guild = member.guild
+    count = get_warnings(guild.id, member.id) + 1
+    set_warnings(guild.id, member.id, count)
+
+    await public_log(
+        guild,
+        f"⚠️ **WARNING {count}/4**\n"
+        f"Member: {member.mention}\n"
+        f"Reason: {reason}"
+    )
+
     try:
-        await message.channel.send(
-            f"⚠️ {message.author.mention}, na-delete ang mensahe mo.\n"
-            f"**Dahilan:** {reason}\n"
-            f"**Kabuuang babala:** {count}\n"
-            "Pakisunod ang mga patakaran ng server.",
-            delete_after=12
+        await member.send(
+            f"You received warning {count}/4 in {guild.name}.\n"
+            f"Reason: {reason}"
         )
-    except discord.Forbidden:
+    except discord.HTTPException:
         pass
 
-async def delete_and_warn(message, reason):
-    try:
-        await message.delete()
-    except (discord.Forbidden, discord.NotFound, discord.HTTPException):
-        pass
-    await send_warning_notice(message, reason)
+    if count >= 4:
+        try:
+            await member.timeout(
+                timedelta(hours=24),
+                reason="Reached 4 moderation warnings"
+            )
+            await public_log(
+                guild,
+                f"⏳ **24-HOUR TIMEOUT**\n"
+                f"Member: {member.mention}\n"
+                f"Reason: Reached 4 warnings."
+            )
+        except discord.Forbidden:
+            await public_log(
+                guild,
+                "⚠️ Could not timeout the member. Check bot permissions."
+            )
 
-def is_promotion(content):
-    low = content.lower()
-    return any(term in low for term in PROMO_WORDS)
 
-async def automatic_moderation(message):
-    if not message.guild or message.author.bot:
-        return False
-
-    # Walang exemption ang roles sa links at bad words.
-    # Server owner lang ang exempted sa promotion rule.
-    content = message.content or ""
-
-    if URL_RE.search(content):
-        await delete_and_warn(message, "Pagbabahagi ng hindi pinahihintulutang link")
-        return True
-
-    if contains_bad_word(content):
-        await delete_and_warn(message, "Paggamit ng mura o nakasasakit na salita")
-        return True
-
-    if is_promotion(content) and not is_owner(message.author):
-        await delete_and_warn(message, "Hindi pinahihintulutang promotion o advertisement")
-        return True
-
-    # Tatlong magkakaparehong sunod-sunod na mensahe sa loob ng 30 segundo.
-    now = time.monotonic()
-    key = (message.guild.id, message.author.id, message.channel.id)
-    normalized = normalize_text(content)
-    if normalized:
-        items = spam_cache[key]
-        items.append((normalized, now, message))
-        while items and now - items[0][1] > 30:
-            items.popleft()
-
-        if len(items) == 3 and len({entry[0] for entry in items}) == 1:
-            last_warn = spam_warned_until.get(key, 0)
-            if now >= last_warn:
-                spam_warned_until[key] = now + 60
-                for _, _, spam_message in list(items):
-                    try:
-                        await spam_message.delete()
-                    except (discord.Forbidden, discord.NotFound, discord.HTTPException):
-                        pass
-                items.clear()
-                count = add_warning(
-                    message.guild.id, message.author.id,
-                    bot.user.id if bot.user else 0,
-                    "Pagpapadala ng 3 magkakaparehong mensahe (spam)"
-                )
-                try:
-                    await message.channel.send(
-                        f"⚠️ {message.author.mention}, binura ang magkakaparehong mensahe mo.\n"
-                        f"**Dahilan:** Spam (3 magkakaparehong mensahe)\n"
-                        f"**Kabuuang babala:** {count}",
-                        delete_after=12
-                    )
-                except discord.Forbidden:
-                    pass
-                return True
-
-    return False
-
-# ---------------- AI-STYLE TAGALOG ASSISTANT ----------------
-
-def find_help_channel(guild, keywords):
-    for channel in guild.text_channels:
-        name = channel.name.lower().replace("-", " ").replace("_", " ")
-        if any(word in name for word in keywords):
-            return channel
-    return None
-
-def assistant_answer(message):
-    text = message.lower().strip()
-    guild = bot.guilds[0] if bot.guilds else None
-
-    if any(word in text for word in ["larp", "website", "web site", "site", "link"]):
-        channel = find_help_channel(
-            message.guild,
-            ["larp", "website", "web", "link", "information", "info", "resource"]
-        )
-        if channel:
-            return f"Makikita mo ang impormasyon tungkol diyan sa {channel.mention}. Tingnan mo ang mga naka-pin na mensahe roon."
-        return "Hindi ko pa alam kung saang channel nakalagay ang LARP website. Pakisabi sa server owner kung anong channel ang dapat kong ituro."
-
-    if any(word in text for word in ["rules", "patakaran", "alituntunin"]):
-        channel = find_help_channel(message.guild, ["rules", "patakaran"])
-        if channel:
-            return f"Basahin ang mga patakaran dito: {channel.mention}."
-        return "Paki-check ang channel na may pangalan na #rules o magtanong sa moderator."
-
-    if any(word in text for word in ["help", "tulong", "paano"]):
-        return "Nandito ako para tumulong! Sabihin mo kung anong hinahanap mo, halimbawa: LARP website, rules, o kung saang channel magpo-post."
-
-    return "Nandito ang SZ Agent para tumulong. Subukan mong itanong kung saan makikita ang LARP website, rules, o tamang channel."
-
-async def assistant_reply(message, question):
-    now = time.monotonic()
-    key = (message.guild.id, message.author.id)
-    normalized = normalize_text(question)
-
-    previous = recent_questions.get(key)
-    if previous and previous[0] == normalized and now - previous[1] < 300:
-        answer = "Ulit-ulit ka, tanga yarn? 😂 Nasagot ko na nga eh! Balikan mo muna sa taas."
-    else:
-        answer = assistant_answer(question)
-
-    recent_questions[key] = (normalized, now)
-    await message.reply(answer, mention_author=False)
-
-# ---------------- HELP EMBED ----------------
-
-def make_help_embed():
-    embed = discord.Embed(
-        title="📘 SZ AGENT — COMMAND CENTER",
-        description="Mga command at tulong sa Tagalog. I-mention ang bot o gamitin ang slash commands.",
-        color=discord.Color.blurple()
-    )
-    embed.add_field(
-        name="🤖 AI Assistant",
-        value="`@SZ Agent help`\n`@SZ Agent commands`\n`@SZ Agent [tanong mo]`",
-        inline=False
-    )
-    embed.add_field(
-        name="🛡️ Moderation",
-        value="`/warn` · `/warnings` · `/secondchance`\n`/kick` · `/ban` · `/timeout` · `/untimeout`\n`/clear`",
-        inline=False
-    )
-    embed.add_field(
-        name="🔒 Channel Control",
-        value="`/lock` · `/unlock`",
-        inline=False
-    )
-    embed.add_field(
-        name="🎭 Role Control",
-        value="`/addrole` · `/removerole`",
-        inline=False
-    )
-    embed.add_field(
-        name="🖼️ Image Permissions (Owner lang)",
-        value="`@SZ Agent allow images @member`\n"
-              "`@SZ Agent deny images @member`\n"
-              "`@SZ Agent disable images`\n"
-              "`@SZ Agent enable images`",
-        inline=False
-    )
-    embed.add_field(
-        name="👑 Owner Commands",
-        value="`@SZ Agent kickbot @bot`\n"
-              "`@SZ Agent allow images @member`\n"
-              "`@SZ Agent deny images @member`\n"
-              "`@SZ Agent disable images`\n"
-              "`@SZ Agent enable images`",
-        inline=False
-    )
-    embed.add_field(
-        name="⚠️ Automatic Protection",
-        value="Awtomatikong nagtatanggal at nagwa-warning sa detected na mura, links, promotion, at 3 magkakaparehong mensahe.",
-        inline=False
-    )
-    embed.set_footer(text="SZ Agent • Sundin ang mga patakaran ng server")
-    return embed
-
-# ---------------- EVENTS ----------------
+# ==========================================
+# BOT START
+# ==========================================
 
 @bot.event
 async def on_ready():
-    print(f"SZ Agent online: {bot.user}")
+    setup_db()
+
     try:
         synced = await bot.tree.sync()
-        print(f"Matagumpay na na-sync ang {len(synced)} slash commands.")
-    except Exception as error:
-        print(f"May error sa pag-sync ng commands: {error}")
+        print(f"Synced {len(synced)} slash commands.")
+    except Exception as e:
+        print("Slash sync error:", e)
+
+    print(f"Logged in as {bot.user}")
+    print("SZ Agent is online!")
+
+
+# ==========================================
+# AUTOMATIC MODERATION
+# ==========================================
 
 @bot.event
 async def on_message(message):
+
     if message.author.bot or not message.guild:
         return
 
-    if await automatic_moderation(message):
-        return
+    # Owner can send links and prohibited words.
+    owner = message.author.id == message.guild.owner_id
 
-    if bot.user not in message.mentions:
-        return
+    if not owner:
 
-    # Tanggalin ang aktuwal na bot mention sa text.
-    content = re.sub(r"<@!?%s>" % bot.user.id, "", message.content).strip()
-    if not content:
-        await message.reply("Nandito ako! I-type ang `help` para makita ang mga puwede kong gawin.")
-        return
+        # Block links
+        if URL_PATTERN.search(message.content):
+            try:
+                await message.delete()
+                await warning(message.author, "Unauthorized link sharing")
+            except discord.Forbidden:
+                pass
+            return
 
-    parts = content.split()
-    command = parts[0].lower()
-    lower = content.lower()
-
-    # Public help / assistant: puwedeng gamitin ng lahat.
-    if command in ("help", "commands"):
-        await message.reply(embed=make_help_embed())
-        return
-
-    if command == "ping":
-        await message.reply("Pong! Online ang SZ Agent. ✅")
-        return
-
-    # Owner-only image controls and bot kick.
-    if command in ("allow", "deny") and len(parts) >= 3 and parts[1].lower() == "images":
-        if not is_owner(message.author):
-            return await message.reply("Owner lang ang puwedeng magbago ng image access.")
-        if len(message.mentions) < 2:
-            return await message.reply("Gamitin: `@SZ Agent allow images @member`")
-        target = message.mentions[1]
-        overwrite = message.channel.overwrites_for(target)
-        overwrite.attach_files = command == "allow"
-        try:
-            await message.channel.set_permissions(target, overwrite=overwrite)
-            state = "pinayagan nang magpadala ng larawan" if command == "allow" else "hindi na pinapayagang magpadala ng larawan"
-            await message.reply(f"{target.mention} ay {state} sa channel na ito.")
-        except discord.Forbidden:
-            await message.reply("Wala akong permission na baguhin ang channel permissions.")
-        return
-
-    if command in ("disable", "enable") and len(parts) >= 2 and parts[1].lower() == "images":
-        if not is_owner(message.author):
-            return await message.reply("Owner lang ang puwedeng magbago ng image access.")
-        overwrite = message.channel.overwrites_for(message.guild.default_role)
-        overwrite.attach_files = False if command == "disable" else None
-        try:
-            await message.channel.set_permissions(message.guild.default_role, overwrite=overwrite)
-            # Ang explicit allow sa isang member ay nananatili kahit naka-disable sa @everyone.
-            await message.reply(
-                "Naka-off na ang pagpapadala ng larawan para sa normal members sa channel na ito."
-                if command == "disable"
-                else "Naibalik na ang default image permission sa channel na ito."
+        # Block configured bad words
+        content = message.content.lower()
+        found_bad_word = any(
+            re.search(
+                r"(?<!\w)" + re.escape(word) + r"(?!\w)",
+                content
             )
-        except discord.Forbidden:
-            await message.reply("Wala akong permission na baguhin ang channel permissions.")
+            for word in BAD_WORDS
+        )
+
+        if found_bad_word:
+            try:
+                await message.delete()
+                await warning(message.author, "Prohibited language")
+            except discord.Forbidden:
+                pass
+            return
+
+        # Anti-spam: 3 messages in 8 seconds
+        key = (message.guild.id, message.author.id)
+        now = time.monotonic()
+        queue = spam_messages[key]
+
+        while queue and now - queue[0][0] > 8:
+            queue.popleft()
+
+        queue.append((now, message))
+
+        if len(queue) >= 3:
+            to_delete = list(queue)
+            queue.clear()
+
+            for _, msg in to_delete:
+                try:
+                    await msg.delete()
+                except discord.HTTPException:
+                    pass
+
+            await warning(message.author, "Repeated spam messages")
+            return
+
+    # Mention commands
+    await bot.process_commands(message)
+
+    # AI mention handling
+    if bot.user in message.mentions and ai:
+        command_words = (
+            "clean", "clear", "kick", "ban", "timeout",
+            "untimeout", "warnings", "secondchance",
+            "announce", "imageaccess", "revokeimage", "help"
+        )
+
+        text = re.sub(r"<@!?\d+>", "", message.content).strip()
+        first_word = text.split()[0].lower() if text else ""
+
+        if first_word in command_words:
+            return
+
+        await answer_ai(message, text)
+
+
+# ==========================================
+# AI ASSISTANT
+# ==========================================
+
+async def answer_ai(message, question):
+
+    if not question:
+        await message.reply("Hello! Ask me anything about our server. 💜")
         return
 
-    if command == "kickbot":
-        if not is_owner(message.author):
-            return await message.reply("Server owner lang ang puwedeng magpaalis ng bot.")
-        if len(message.mentions) < 2:
-            return await message.reply("Gamitin: `@SZ Agent kickbot @bot`")
-        target = message.mentions[1]
-        if not target.bot:
-            return await message.reply("Bot account lang ang puwedeng alisin gamit ang command na ito.")
-        if not can_manage_target(message.guild, message.author, target):
-            return await message.reply("Hindi ko maaalis ang bot na iyon dahil sa role hierarchy.")
+    normalized = " ".join(question.lower().split())
+    key = (message.guild.id, message.author.id)
+    previous = last_questions.get(key)
+
+    if previous and previous[0] == normalized and time.time() - previous[1] < 300:
+        await message.reply(
+            "Boss, nasagot ko na iyan kanina. 😂 "
+            "Balikan mo muna ang previous answer ko!"
+        )
+        return
+
+    last_questions[key] = (normalized, time.time())
+
+    channels = [
+        f"#{channel.name}"
+        for channel in message.guild.text_channels
+    ]
+
+    server_info = ", ".join(channels)
+
+    prompt = f"""
+You are SZ Agent, a helpful Discord community assistant.
+
+Answer in the language the member uses.
+You can guide members around their Discord server.
+
+Actual server text channels:
+{server_info}
+
+Never invent a channel name.
+If you cannot identify the correct channel, tell the member to ask the server owner.
+Give clear, friendly, useful answers.
+Do not insult members for asking questions.
+"""
+
+    try:
+        async with message.channel.typing():
+            response = await asyncio.to_thread(
+                ai.responses.create,
+                model=AI_MODEL,
+                instructions=prompt,
+                input=question
+            )
+
+        answer = response.output_text or "Sorry, I couldn't generate an answer."
+        await message.reply(answer[:1900])
+
+    except Exception as e:
+        print("AI error:", e)
+        await message.reply("Sorry, the AI is temporarily unavailable.")
+
+
+# ==========================================
+# MENTION COMMANDS - OWNER ONLY
+# ==========================================
+
+@bot.command()
+async def help(ctx):
+    if not ctx.guild:
+        return
+
+    embed = discord.Embed(
+        title="💜 SZ Agent Commands",
+        description="Owner-only moderation commands.",
+        color=discord.Color.purple()
+    )
+
+    embed.add_field(
+        name="Cleaning",
+        value="@SZ Agent clean 10",
+        inline=False
+    )
+    embed.add_field(
+        name="Kick",
+        value="@SZ Agent kick @member reason",
+        inline=False
+    )
+    embed.add_field(
+        name="Ban",
+        value="@SZ Agent ban @member reason",
+        inline=False
+    )
+    embed.add_field(
+        name="Timeout",
+        value="@SZ Agent timeout @member 1d",
+        inline=False
+    )
+    embed.add_field(
+        name="Remove timeout",
+        value="@SZ Agent untimeout @member",
+        inline=False
+    )
+    embed.add_field(
+        name="Warnings",
+        value="@SZ Agent warnings @member",
+        inline=False
+    )
+    embed.add_field(
+        name="Second Chance",
+        value="@SZ Agent second chance @member",
+        inline=False
+    )
+    embed.add_field(
+        name="Image Access",
+        value="@SZ Agent imageaccess @member 10m",
+        inline=False
+    )
+    embed.add_field(
+        name="AI Assistant",
+        value="@SZ Agent your question",
+        inline=False
+    )
+
+    await ctx.send(embed=embed)
+
+
+@bot.command()
+async def clean(ctx, amount: int = 10):
+    if not is_owner(ctx):
+        return await ctx.reply("❌ Owner only.")
+
+    amount = max(1, min(amount, 100))
+    deleted = await ctx.channel.purge(limit=amount + 1)
+
+    await ctx.send(
+        f"🧹 **Chat Cleaned!**\n"
+        f"Cleaned by: {ctx.author.mention}\n"
+        f"Messages removed: {len(deleted) - 1}",
+        delete_after=10
+    )
+
+    await public_log(
+        ctx.guild,
+        f"🧹 {ctx.author.mention} cleaned {len(deleted)-1} messages."
+    )
+
+
+@bot.command()
+async def kick(ctx, member: discord.Member, *, reason="No reason given"):
+    if not is_owner(ctx):
+        return await ctx.reply("❌ Owner only.")
+
+    if member.id == ctx.guild.owner_id or member.top_role >= ctx.author.top_role:
+        return await ctx.reply("Cannot kick this member.")
+
+    await member.kick(reason=reason)
+    await public_log(ctx.guild, f"👢 {member} was kicked. Reason: {reason}")
+    await ctx.send(f"👢 Kicked **{member}**.")
+
+
+@bot.command()
+async def ban(ctx, member: discord.Member, *, reason="No reason given"):
+    if not is_owner(ctx):
+        return await ctx.reply("❌ Owner only.")
+
+    if member.id == ctx.guild.owner_id or member.top_role >= ctx.author.top_role:
+        return await ctx.reply("Cannot ban this member.")
+
+    await member.ban(reason=reason)
+    await public_log(ctx.guild, f"🔨 {member} was banned. Reason: {reason}")
+    await ctx.send(f"🔨 Banned **{member}**.")
+
+
+@bot.command()
+async def timeout(ctx, member: discord.Member, duration="1d"):
+    if not is_owner(ctx):
+        return await ctx.reply("❌ Owner only.")
+
+    if member.id == ctx.guild.owner_id or member.top_role >= ctx.author.top_role:
+        return await ctx.reply("Cannot timeout this member.")
+
+    match = re.fullmatch(r"(\d+)(m|h|d)", duration.lower())
+    if not match:
+        return await ctx.reply("Use 10m, 2h, or 1d.")
+
+    amount = int(match.group(1))
+    unit = match.group(2)
+
+    seconds = amount * {"m": 60, "h": 3600, "d": 86400}[unit]
+
+    if seconds > 28 * 86400:
+        return await ctx.reply("Maximum timeout is 28 days.")
+
+    await member.timeout(timedelta(seconds=seconds))
+    await public_log(ctx.guild, f"⏳ {member.mention} timed out for {duration}.")
+    await ctx.send(f"⏳ Timed out {member.mention} for {duration}.")
+
+
+@bot.command()
+async def untimeout(ctx, member: discord.Member):
+    if not is_owner(ctx):
+        return await ctx.reply("❌ Owner only.")
+
+    await member.timeout(None, reason="Owner removed timeout")
+    await public_log(ctx.guild, f"🔓 Timeout removed for {member.mention}.")
+    await ctx.send(f"🔓 Timeout removed for {member.mention}.")
+
+
+@bot.command()
+async def warnings(ctx, member: discord.Member):
+    if not is_owner(ctx):
+        return await ctx.reply("❌ Owner only.")
+
+    count = get_warnings(ctx.guild.id, member.id)
+    await ctx.send(f"⚠️ {member.mention} has **{count}/4 warnings**.")
+
+
+@bot.command()
+async def secondchance(ctx, member: discord.Member):
+    if not is_owner(ctx):
+        return await ctx.reply("❌ Owner only.")
+
+    set_warnings(ctx.guild.id, member.id, 0)
+    await member.timeout(None, reason="Second chance granted by owner")
+
+    await public_log(
+        ctx.guild,
+        f"💜 **SECOND CHANCE**\n"
+        f"Member: {member.mention}\n"
+        f"Warnings cleared and timeout removed.\n"
+        f"Granted by: {ctx.author.mention}"
+    )
+    await ctx.send(f"💜 Second chance given to {member.mention}!")
+
+
+@bot.command()
+async def announce(ctx, channel: discord.TextChannel, *, message):
+    if not is_owner(ctx):
+        return await ctx.reply("❌ Owner only.")
+
+    embed = discord.Embed(
+        title="📢 SERVER ANNOUNCEMENT",
+        description=message,
+        color=discord.Color.purple(),
+        timestamp=datetime.now(timezone.utc)
+    )
+    embed.set_footer(text=f"Posted by {ctx.author}")
+
+    await channel.send(embed=embed)
+    await ctx.send("✅ Announcement published!")
+
+
+# ==========================================
+# TEMPORARY IMAGE ACCESS
+# ==========================================
+
+def parse_duration(value):
+    match = re.fullmatch(r"(\d+)(m|h|d)", value.lower())
+    if not match:
+        return None
+
+    amount = int(match.group(1))
+    unit = match.group(2)
+    seconds = amount * {"m": 60, "h": 3600, "d": 86400}[unit]
+
+    if seconds > 7 * 86400:
+        return None
+
+    return seconds
+
+
+async def restore_image_access(guild_id, channel_id, user_id):
+    con = sqlite3.connect(DB)
+    row = con.execute(
+        """SELECT expires FROM image_access
+        WHERE guild_id=? AND channel_id=? AND user_id=?""",
+        (guild_id, channel_id, user_id)
+    ).fetchone()
+    con.close()
+
+    if not row:
+        return
+
+    wait = max(0, row[0] - int(time.time()))
+    await asyncio.sleep(wait)
+
+    guild = bot.get_guild(guild_id)
+    if not guild:
+        return
+
+    channel = guild.get_channel(channel_id)
+    member = guild.get_member(user_id)
+
+    if channel and member:
+        overwrite = channel.overwrites_for(member)
+        overwrite.attach_files = False
         try:
-            await target.kick(reason=f"Hiniling ng server owner na si {message.author}")
-            await message.reply(f"Naalis na ang bot na {target.mention}.")
-        except discord.Forbidden:
-            await message.reply("Wala akong Kick Members permission o mas mataas ang role ng target bot.")
-        return
+            await channel.set_permissions(member, overwrite=overwrite)
+        except discord.HTTPException:
+            pass
 
-    # Moderation commands: moderator/admin only.
-    if not is_moderator(message.author):
-        await assistant_reply(message, content)
-        return
+    con = sqlite3.connect(DB)
+    con.execute(
+        "DELETE FROM image_access WHERE guild_id=? AND channel_id=? AND user_id=?",
+        (guild_id, channel_id, user_id)
+    )
+    con.commit()
+    con.close()
 
-    if command == "warn":
-        if len(message.mentions) < 2:
-            return await message.reply("Gamitin: `@SZ Agent warn @member dahilan`")
-        target = message.mentions[1]
-        reason = " ".join(parts[2:]) or "Walang ibinigay na dahilan"
-        count = add_warning(message.guild.id, target.id, message.author.id, reason)
-        await message.reply(f"Na-warningan si {target.mention}.\n**Dahilan:** {reason}\n**Kabuuang babala:** {count}")
 
-    elif command == "warnings":
-        if len(message.mentions) < 2:
-            return await message.reply("Gamitin: `@SZ Agent warnings @member`")
-        target = message.mentions[1]
-        rows = get_warning_reasons(message.guild.id, target.id)
-        if not rows:
-            return await message.reply(f"Walang warning si {target.mention}.")
-        details = "\n".join(f"• {reason} — {created}" for reason, created in rows)
-        await message.reply(f"**Babala ni {target.display_name}: {get_warning_count(message.guild.id, target.id)}**\n{details}")
+@bot.command()
+async def imageaccess(ctx, member: discord.Member, duration="10m"):
+    if not is_owner(ctx):
+        return await ctx.reply("❌ Owner only.")
 
-    elif command == "secondchance":
-        if len(message.mentions) < 2:
-            return await message.reply("Gamitin: `@SZ Agent secondchance @member`")
-        target = message.mentions[1]
-        clear_warnings(message.guild.id, target.id)
-        await message.reply(f"Na-clear na ang warnings ni {target.mention}.")
+    seconds = parse_duration(duration)
+    if seconds is None:
+        return await ctx.reply("Use 10m, 1h, or 1d. Maximum 7 days.")
 
-    elif command == "clear":
-        if not message.author.guild_permissions.manage_messages:
-            return await message.reply("Kailangan mo ng Manage Messages permission.")
-        if len(parts) < 2 or not parts[1].isdigit():
-            return await message.reply("Gamitin: `@SZ Agent clear 10`")
-        amount = min(int(parts[1]), 100)
-        deleted = await message.channel.purge(limit=amount + 1)
-        await message.channel.send(f"Na-delete ang {max(0, len(deleted)-1)} mensahe.", delete_after=5)
+    overwrite = ctx.channel.overwrites_for(member)
+    overwrite.attach_files = True
+    await ctx.channel.set_permissions(member, overwrite=overwrite)
 
-    elif command in ("kick", "ban", "timeout", "untimeout"):
-        if len(message.mentions) < 2:
-            return await message.reply(f"Gamitin: `@SZ Agent {command} @member`")
-        target = message.mentions[1]
-        if not can_manage_target(message.guild, message.author, target):
-            return await message.reply("Hindi puwedeng i-moderate ang member na iyon dahil sa role hierarchy.")
-        try:
-            if command == "kick":
-                if not message.author.guild_permissions.kick_members:
-                    return await message.reply("Kailangan mo ng Kick Members permission.")
-                await target.kick(reason=f"By {message.author}")
-                await message.reply(f"Na-kick si {target}.")
-            elif command == "ban":
-                if not message.author.guild_permissions.ban_members:
-                    return await message.reply("Kailangan mo ng Ban Members permission.")
-                await target.ban(reason=f"By {message.author}")
-                await message.reply(f"Na-ban si {target}.")
-            elif command == "timeout":
-                if not message.author.guild_permissions.moderate_members:
-                    return await message.reply("Kailangan mo ng Moderate Members permission.")
-                await target.timeout(timedelta(minutes=10), reason=f"By {message.author}")
-                await message.reply(f"Na-timeout si {target.mention} nang 10 minuto.")
-            else:
-                if not message.author.guild_permissions.moderate_members:
-                    return await message.reply("Kailangan mo ng Moderate Members permission.")
-                await target.timeout(None, reason=f"By {message.author}")
-                await message.reply(f"Inalis ang timeout ni {target.mention}.")
-        except discord.Forbidden:
-            await message.reply("Hindi ito nagawa. Tingnan ang bot permissions at role hierarchy.")
+    con = sqlite3.connect(DB)
+    con.execute(
+        """INSERT OR REPLACE INTO image_access
+        (guild_id, channel_id, user_id, expires)
+        VALUES (?, ?, ?, ?)""",
+        (ctx.guild.id, ctx.channel.id, member.id, int(time.time()) + seconds)
+    )
+    con.commit()
+    con.close()
 
-    elif command in ("lock", "unlock"):
-        if not message.author.guild_permissions.manage_channels:
-            return await message.reply("Kailangan mo ng Manage Channels permission.")
-        overwrite = message.channel.overwrites_for(message.guild.default_role)
-        overwrite.send_messages = False if command == "lock" else None
-        await message.channel.set_permissions(message.guild.default_role, overwrite=overwrite)
-        await message.reply("Naka-lock na ang channel." if command == "lock" else "Na-unlock na ang channel.")
+    asyncio.create_task(
+        restore_image_access(ctx.guild.id, ctx.channel.id, member.id)
+    )
 
-    elif command in ("addrole", "removerole"):
-        if len(message.mentions) < 2 or not message.role_mentions:
-            return await message.reply(f"Gamitin: `@SZ Agent {command} @member @role`")
-        if not message.author.guild_permissions.manage_roles:
-            return await message.reply("Kailangan mo ng Manage Roles permission.")
-        target = message.mentions[1]
-        role = message.role_mentions[0]
-        if role >= message.guild.me.top_role or (not is_owner(message.author) and role >= message.author.top_role):
-            return await message.reply("Hindi puwedeng baguhin ang role na iyon dahil sa role hierarchy.")
-        if command == "addrole":
-            await target.add_roles(role)
-            await message.reply(f"Naibigay ang role na {role.name} kay {target.mention}.")
-        else:
-            await target.remove_roles(role)
-            await message.reply(f"Naalis ang role na {role.name} kay {target.mention}.")
+    await public_log(
+        ctx.guild,
+        f"🖼️ {member.mention} received temporary image access "
+        f"for {duration} in {ctx.channel.mention}."
+    )
+    await ctx.send(f"🖼️ Image access granted to {member.mention} for {duration}.")
 
-    else:
-        await assistant_reply(message, content)
 
-# ---------------- SLASH COMMANDS ----------------
+@bot.command()
+async def revokeimage(ctx, member: discord.Member):
+    if not is_owner(ctx):
+        return await ctx.reply("❌ Owner only.")
 
-async def send_reply(interaction, content, ephemeral=True):
-    if interaction.response.is_done():
-        await interaction.followup.send(content, ephemeral=ephemeral)
-    else:
-        await interaction.response.send_message(content, ephemeral=ephemeral)
+    overwrite = ctx.channel.overwrites_for(member)
+    overwrite.attach_files = False
+    await ctx.channel.set_permissions(member, overwrite=overwrite)
 
-@bot.tree.command(name="help", description="Ipakita ang lahat ng SZ Agent commands")
-async def help_command(interaction: discord.Interaction):
-    await interaction.response.send_message(embed=make_help_embed(), ephemeral=True)
+    con = sqlite3.connect(DB)
+    con.execute(
+        "DELETE FROM image_access WHERE guild_id=? AND channel_id=? AND user_id=?",
+        (ctx.guild.id, ctx.channel.id, member.id)
+    )
+    con.commit()
+    con.close()
 
-@bot.tree.command(name="ping", description="Tingnan kung online ang bot")
-async def ping(interaction: discord.Interaction):
-    await send_reply(interaction, "Pong! Online ang SZ Agent. ✅", False)
+    await public_log(ctx.guild, f"🖼️ Image access revoked for {member.mention}.")
+    await ctx.send(f"Image access revoked for {member.mention}.")
 
-@bot.tree.command(name="warn", description="Bigyan ng warning ang member")
-@app_commands.describe(member="Member na bibigyan ng warning", reason="Dahilan ng warning")
-async def warn(interaction: discord.Interaction, member: discord.Member, reason: str = "Walang ibinigay na dahilan"):
-    if not is_moderator(interaction.user):
-        return await send_reply(interaction, "Hindi ka awtorisadong gumamit nito.")
-    count = add_warning(interaction.guild.id, member.id, interaction.user.id, reason)
-    await send_reply(interaction, f"Na-warningan si {member.mention}.\n**Dahilan:** {reason}\n**Kabuuang babala:** {count}")
 
-@bot.tree.command(name="warnings", description="Tingnan ang warnings ng member")
-async def warnings(interaction: discord.Interaction, member: discord.Member):
-    if not is_moderator(interaction.user):
-        return await send_reply(interaction, "Hindi ka awtorisadong gumamit nito.")
-    rows = get_warning_reasons(interaction.guild.id, member.id)
-    if not rows:
-        return await send_reply(interaction, f"Walang warning si {member.mention}.")
-    details = "\n".join(f"• {reason} — {created}" for reason, created in rows)
-    await send_reply(interaction, f"**Warnings ni {member.display_name}: {get_warning_count(interaction.guild.id, member.id)}**\n{details}")
+# ==========================================
+# SLASH COMMANDS - OWNER ONLY
+# ==========================================
 
-@bot.tree.command(name="secondchance", description="I-clear ang warnings ng member")
-async def secondchance(interaction: discord.Interaction, member: discord.Member):
-    if not is_moderator(interaction.user):
-        return await send_reply(interaction, "Hindi ka awtorisadong gumamit nito.")
-    clear_warnings(interaction.guild.id, member.id)
-    await send_reply(interaction, f"Na-clear na ang warnings ni {member.mention}.")
+@bot.tree.command(name="clean", description="Clean messages")
+@app_commands.describe(amount="Number of messages to remove")
+async def slash_clean(interaction: discord.Interaction, amount: int = 10):
+    if not await owner_slash(interaction):
+        return await interaction.response.send_message("Owner only.", ephemeral=True)
 
-@bot.tree.command(name="clear", description="Mag-delete ng mga mensahe")
-@app_commands.describe(amount="Bilang ng mensaheng buburahin (1 hanggang 100)")
-async def clear(interaction: discord.Interaction, amount: app_commands.Range[int, 1, 100]):
-    if not interaction.user.guild_permissions.manage_messages:
-        return await send_reply(interaction, "Kailangan mo ng Manage Messages permission.")
+    amount = max(1, min(amount, 100))
     await interaction.response.defer(ephemeral=True)
     deleted = await interaction.channel.purge(limit=amount)
-    await interaction.followup.send(f"Na-delete ang {len(deleted)} mensahe.", ephemeral=True)
 
-@bot.tree.command(name="kick", description="I-kick ang isang member")
-async def kick(interaction: discord.Interaction, member: discord.Member, reason: str = "Walang ibinigay na dahilan"):
-    if not interaction.user.guild_permissions.kick_members or not can_manage_target(interaction.guild, interaction.user, member):
-        return await send_reply(interaction, "Hindi ka awtorisado o may problema sa role hierarchy.")
+    await interaction.followup.send(f"🧹 Removed {len(deleted)} messages.")
+    await public_log(interaction.guild, f"🧹 {interaction.user.mention} cleaned {len(deleted)} messages.")
+
+
+@bot.tree.command(name="kick", description="Kick a member")
+async def slash_kick(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason given"):
+    if not await owner_slash(interaction):
+        return await interaction.response.send_message("Owner only.", ephemeral=True)
+
+    if member.id == interaction.guild.owner_id or member.top_role >= interaction.user.top_role:
+        return await interaction.response.send_message("Cannot kick this member.", ephemeral=True)
+
     await member.kick(reason=reason)
-    await send_reply(interaction, f"Na-kick si {member}.")
+    await interaction.response.send_message(f"👢 Kicked {member}.")
+    await public_log(interaction.guild, f"👢 {member} kicked. Reason: {reason}")
 
-@bot.tree.command(name="ban", description="I-ban ang isang member")
-async def ban(interaction: discord.Interaction, member: discord.Member, reason: str = "Walang ibinigay na dahilan"):
-    if not interaction.user.guild_permissions.ban_members or not can_manage_target(interaction.guild, interaction.user, member):
-        return await send_reply(interaction, "Hindi ka awtorisado o may problema sa role hierarchy.")
+
+@bot.tree.command(name="ban", description="Ban a member")
+async def slash_ban(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason given"):
+    if not await owner_slash(interaction):
+        return await interaction.response.send_message("Owner only.", ephemeral=True)
+
+    if member.id == interaction.guild.owner_id or member.top_role >= interaction.user.top_role:
+        return await interaction.response.send_message("Cannot ban this member.", ephemeral=True)
+
     await member.ban(reason=reason)
-    await send_reply(interaction, f"Na-ban si {member}.")
+    await interaction.response.send_message(f"🔨 Banned {member}.")
+    await public_log(interaction.guild, f"🔨 {member} banned. Reason: {reason}")
 
-@bot.tree.command(name="timeout", description="I-timeout ang isang member")
-async def timeout(interaction: discord.Interaction, member: discord.Member, minutes: app_commands.Range[int, 1, 40320]):
-    if not interaction.user.guild_permissions.moderate_members or not can_manage_target(interaction.guild, interaction.user, member):
-        return await send_reply(interaction, "Hindi ka awtorisado o may problema sa role hierarchy.")
-    await member.timeout(timedelta(minutes=minutes))
-    await send_reply(interaction, f"Na-timeout si {member.mention} nang {minutes} minuto.")
 
-@bot.tree.command(name="untimeout", description="Alisin ang timeout ng member")
-async def untimeout(interaction: discord.Interaction, member: discord.Member):
-    if not interaction.user.guild_permissions.moderate_members or not can_manage_target(interaction.guild, interaction.user, member):
-        return await send_reply(interaction, "Hindi ka awtorisado o may problema sa role hierarchy.")
-    await member.timeout(None)
-    await send_reply(interaction, f"Inalis ang timeout ni {member.mention}.")
+@bot.tree.command(name="timeout", description="Timeout a member")
+async def slash_timeout(interaction: discord.Interaction, member: discord.Member, duration: str = "1d"):
+    if not await owner_slash(interaction):
+        return await interaction.response.send_message("Owner only.", ephemeral=True)
 
-@bot.tree.command(name="lock", description="I-lock ang kasalukuyang channel")
-async def lock(interaction: discord.Interaction):
-    if not interaction.user.guild_permissions.manage_channels:
-        return await send_reply(interaction, "Kailangan mo ng Manage Channels permission.")
-    overwrite = interaction.channel.overwrites_for(interaction.guild.default_role)
-    overwrite.send_messages = False
-    await interaction.channel.set_permissions(interaction.guild.default_role, overwrite=overwrite)
-    await send_reply(interaction, "Naka-lock na ang channel.")
+    match = re.fullmatch(r"(\d+)(m|h|d)", duration.lower())
+    if not match:
+        return await interaction.response.send_message("Use 10m, 2h, or 1d.", ephemeral=True)
 
-@bot.tree.command(name="unlock", description="I-unlock ang kasalukuyang channel")
-async def unlock(interaction: discord.Interaction):
-    if not interaction.user.guild_permissions.manage_channels:
-        return await send_reply(interaction, "Kailangan mo ng Manage Channels permission.")
-    overwrite = interaction.channel.overwrites_for(interaction.guild.default_role)
-    overwrite.send_messages = None
-    await interaction.channel.set_permissions(interaction.guild.default_role, overwrite=overwrite)
-    await send_reply(interaction, "Na-unlock na ang channel.")
+    seconds = int(match.group(1)) * {"m": 60, "h": 3600, "d": 86400}[match.group(2)]
+    if seconds > 28 * 86400:
+        return await interaction.response.send_message("Maximum 28 days.", ephemeral=True)
 
-@bot.tree.command(name="addrole", description="Magbigay ng role sa member")
-async def addrole(interaction: discord.Interaction, member: discord.Member, role: discord.Role):
-    if not interaction.user.guild_permissions.manage_roles:
-        return await send_reply(interaction, "Kailangan mo ng Manage Roles permission.")
-    if role >= interaction.guild.me.top_role or (not is_owner(interaction.user) and role >= interaction.user.top_role):
-        return await send_reply(interaction, "Hindi puwedeng baguhin ang role na iyon dahil sa role hierarchy.")
-    await member.add_roles(role)
-    await send_reply(interaction, f"Naibigay ang {role.name} kay {member.mention}.")
+    await member.timeout(timedelta(seconds=seconds))
+    await interaction.response.send_message(f"⏳ Timed out {member.mention}.")
+    await public_log(interaction.guild, f"⏳ {member.mention} timed out for {duration}.")
 
-@bot.tree.command(name="removerole", description="Alisin ang role sa member")
-async def removerole(interaction: discord.Interaction, member: discord.Member, role: discord.Role):
-    if not interaction.user.guild_permissions.manage_roles:
-        return await send_reply(interaction, "Kailangan mo ng Manage Roles permission.")
-    if role >= interaction.guild.me.top_role or (not is_owner(interaction.user) and role >= interaction.user.top_role):
-        return await send_reply(interaction, "Hindi puwedeng baguhin ang role na iyon dahil sa role hierarchy.")
-    await member.remove_roles(role)
-    await send_reply(interaction, f"Naalis ang {role.name} kay {member.mention}.")
+
+@bot.tree.command(name="warnings", description="Check member warnings")
+async def slash_warnings(interaction: discord.Interaction, member: discord.Member):
+    if not await owner_slash(interaction):
+        return await interaction.response.send_message("Owner only.", ephemeral=True)
+
+    count = get_warnings(interaction.guild.id, member.id)
+    await interaction.response.send_message(f"{member.mention}: {count}/4 warnings.")
+
+
+@bot.tree.command(name="secondchance", description="Clear warnings and remove timeout")
+async def slash_secondchance(interaction: discord.Interaction, member: discord.Member):
+    if not await owner_slash(interaction):
+        return await interaction.response.send_message("Owner only.", ephemeral=True)
+
+    set_warnings(interaction.guild.id, member.id, 0)
+    await member.timeout(None, reason="Second chance by owner")
+    await interaction.response.send_message(f"💜 Second chance granted to {member.mention}!")
+    await public_log(interaction.guild, f"💜 Second chance granted to {member.mention}.")
+
+
+@bot.tree.command(name="announce", description="Send a server announcement")
+async def slash_announce(
+    interaction: discord.Interaction,
+    channel: discord.TextChannel,
+    title: str,
+    message: str
+):
+    if not await owner_slash(interaction):
+        return await interaction.response.send_message("Owner only.", ephemeral=True)
+
+    embed = discord.Embed(
+        title=title,
+        description=message,
+        color=discord.Color.purple()
+    )
+    embed.set_footer(text=f"Posted by {interaction.user}")
+
+    await channel.send(embed=embed)
+    await interaction.response.send_message("📢 Announcement published!")
+
+
+@bot.tree.command(name="imageaccess", description="Give temporary image permission")
+async def slash_imageaccess(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    duration: str = "10m"
+):
+    if not await owner_slash(interaction):
+        return await interaction.response.send_message("Owner only.", ephemeral=True)
+
+    seconds = parse_duration(duration)
+    if seconds is None:
+        return await interaction.response.send_message("Use 10m, 1h, or 1d.", ephemeral=True)
+
+    channel = interaction.channel
+    overwrite = channel.overwrites_for(member)
+    overwrite.attach_files = True
+    await channel.set_permissions(member, overwrite=overwrite)
+
+    con = sqlite3.connect(DB)
+    con.execute(
+        "INSERT OR REPLACE INTO image_access VALUES (?, ?, ?, ?)",
+        (interaction.guild.id, channel.id, member.id, int(time.time()) + seconds)
+    )
+    con.commit()
+    con.close()
+
+    asyncio.create_task(
+        restore_image_access(interaction.guild.id, channel.id, member.id)
+    )
+
+    await interaction.response.send_message(f"🖼️ Image access granted to {member.mention} for {duration}.")
+    await public_log(interaction.guild, f"🖼️ Image access granted to {member.mention} for {duration}.")
+
+
+# ==========================================
+# RESTART RECOVERY
+# ==========================================
+
+@bot.event
+async def setup_hook():
+    setup_db()
+
+    con = sqlite3.connect(DB)
+    rows = con.execute(
+        "SELECT guild_id, channel_id, user_id FROM image_access"
+    ).fetchall()
+    con.close()
+
+    for guild_id, channel_id, user_id in rows:
+        asyncio.create_task(
+            restore_image_access(guild_id, channel_id, user_id)
+        )
+
+
+# ==========================================
+# RUN
+# ==========================================
 
 bot.run(TOKEN)
