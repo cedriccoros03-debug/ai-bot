@@ -2,27 +2,109 @@
 import os
 import re
 import sqlite3
-from datetime import timedelta
-from urllib.parse import urlparse
-
 import discord
+
+from datetime import timedelta
 from discord.ext import commands
 from discord import app_commands
 
-
-# ==============================
-# SZ AGENT CONFIGURATION
-# ==============================
+# =====================================
+# CONFIG
+# =====================================
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 
 if not TOKEN:
-    raise RuntimeError("Missing DISCORD_TOKEN")
+    raise RuntimeError("DISCORD_TOKEN is missing!")
 
-BLOCKED_DOMAINS = {
-    "bit.ly",
-    "tinyurl.com",
-}
+intents = discord.Intents.default()
+intents.guilds = True
+intents.members = True
+intents.message_content = True
+
+bot = commands.Bot(command_prefix="!", intents=intents)
+
+# =====================================
+# DATABASE
+# =====================================
+
+db = sqlite3.connect("warnings.db")
+
+db.execute("""
+CREATE TABLE IF NOT EXISTS warnings (
+    guild_id INTEGER,
+    user_id INTEGER,
+    moderator_id INTEGER,
+    reason TEXT
+)
+""")
+db.commit()
+
+
+def add_warning(guild, user, moderator, reason):
+    db.execute(
+        "INSERT INTO warnings VALUES (?, ?, ?, ?)",
+        (guild, user, moderator, reason)
+    )
+    db.commit()
+
+
+def get_warnings(guild, user):
+    result = db.execute(
+        "SELECT COUNT(*) FROM warnings WHERE guild_id=? AND user_id=?",
+        (guild, user)
+    ).fetchone()
+    return result[0]
+
+
+def clear_warnings(guild, user):
+    db.execute(
+        "DELETE FROM warnings WHERE guild_id=? AND user_id=?",
+        (guild, user)
+    )
+    db.commit()
+
+
+# =====================================
+# PERMISSIONS
+# =====================================
+
+def is_moderator(member):
+    p = member.guild_permissions
+    return (
+        p.administrator
+        or p.manage_messages
+        or p.moderate_members
+    )
+
+
+def can_manage_target(guild, actor, target):
+    if target.id == guild.owner_id:
+        return False
+    if target.id == actor.id:
+        return False
+    if target.top_role >= actor.top_role:
+        return False
+    if target.top_role >= guild.me.top_role:
+        return False
+    return True
+
+
+async def respond(interaction, text, ephemeral=True):
+    if interaction.response.is_done():
+        await interaction.followup.send(text, ephemeral=ephemeral)
+    else:
+        await interaction.response.send_message(text, ephemeral=ephemeral)
+
+
+# =====================================
+# LINK AND WORD FILTER
+# =====================================
+
+LINK_PATTERN = re.compile(
+    r"(?i)(?:https?://|www\.)\S+|"
+    r"\b(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/\S*)?"
+)
 
 BAD_WORDS = {
     "putangina",
@@ -34,502 +116,454 @@ BAD_WORDS = {
     "pakyu",
     "fuck",
     "shit",
-    "bitch",
+    "bitch"
 }
 
-INVITE_PATTERN = re.compile(
-    r"(?:https?://)?(?:www\.)?"
-    r"(?:discord\.gg|discord\.com/invite|discordapp\.com/invite)/[^\s]+",
-    re.IGNORECASE
-)
 
-URL_PATTERN = re.compile(
-    r"(?:https?://|www\.)[^\s<>()]+",
-    re.IGNORECASE
-)
-
-intents = discord.Intents.default()
-intents.message_content = True
-intents.members = True
-
-bot = commands.Bot(command_prefix="!", intents=intents)
+def has_link(content):
+    return bool(LINK_PATTERN.search(content))
 
 
-# ==============================
-# DATABASE
-# ==============================
+def has_bad_word(content):
+    normalized = re.sub(r"[^a-z0-9]", "", content.lower())
 
-db = sqlite3.connect("warnings.db")
-
-db.execute("""
-CREATE TABLE IF NOT EXISTS warnings (
-    guild_id INTEGER,
-    user_id INTEGER,
-    count INTEGER DEFAULT 0,
-    PRIMARY KEY (guild_id, user_id)
-)
-""")
-
-db.commit()
-
-
-def get_count(guild_id, user_id):
-    row = db.execute(
-        "SELECT count FROM warnings WHERE guild_id=? AND user_id=?",
-        (guild_id, user_id)
-    ).fetchone()
-
-    return row[0] if row else 0
-
-
-def add_warning(guild_id, user_id):
-    db.execute("""
-        INSERT INTO warnings VALUES (?, ?, 1)
-        ON CONFLICT(guild_id, user_id)
-        DO UPDATE SET count=count+1
-    """, (guild_id, user_id))
-
-    db.commit()
-
-
-def reset_warning(guild_id, user_id):
-    db.execute(
-        "DELETE FROM warnings WHERE guild_id=? AND user_id=?",
-        (guild_id, user_id)
+    return any(
+        re.sub(r"[^a-z0-9]", "", word) in normalized
+        for word in BAD_WORDS
     )
-
-    db.commit()
-
-
-# ==============================
-# PERMISSION CHECKS
-# ==============================
-
-def has_permission(member, permission):
-    return (
-        member.guild_permissions.administrator
-        or getattr(member.guild_permissions, permission, False)
-    )
-
-
-async def moderate_check(message, target, permission):
-    guild = message.guild
-    actor = message.author
-    me = guild.me
-
-    if not has_permission(actor, permission):
-        await message.reply(
-            f"❌ You need {permission.replace('_', ' ').title()} permission."
-        )
-        return False
-
-    if target.id == actor.id or target == guild.owner:
-        await message.reply(
-            "❌ You cannot target yourself or the server owner."
-        )
-        return False
-
-    if me is None or target.top_role >= me.top_role:
-        await message.reply("❌ The bot's role is not high enough.")
-        return False
-
-    if actor != guild.owner and target.top_role >= actor.top_role:
-        await message.reply("❌ Target has an equal or higher role.")
-        return False
-
-    return True
-
-
-async def slash_check(interaction, member, permission):
-    guild = interaction.guild
-    actor = interaction.user
-    me = guild.me
-
-    if not has_permission(actor, permission):
-        await interaction.response.send_message(
-            "❌ Missing required permission.",
-            ephemeral=True
-        )
-        return False
-
-    if member == actor or member == guild.owner:
-        await interaction.response.send_message(
-            "❌ You cannot target yourself or the server owner.",
-            ephemeral=True
-        )
-        return False
-
-    if me is None or member.top_role >= me.top_role:
-        await interaction.response.send_message(
-            "❌ Bot role hierarchy prevents this action.",
-            ephemeral=True
-        )
-        return False
-
-    if actor != guild.owner and member.top_role >= actor.top_role:
-        await interaction.response.send_message(
-            "❌ Target has an equal or higher role.",
-            ephemeral=True
-        )
-        return False
-
-    return True
-
-
-def get_target(message):
-    return next(
-        (
-            member for member in message.mentions
-            if bot.user and member.id != bot.user.id
-        ),
-        None
-    )
-
-
-async def confirm(message, action):
-    await message.reply(
-        f"Confirm **{action}**? Type `CONFIRM` within 20 seconds."
-    )
-
-    def check(m):
-        return (
-            m.author.id == message.author.id
-            and m.channel.id == message.channel.id
-        )
-
-    try:
-        answer = await bot.wait_for(
-            "message",
-            check=check,
-            timeout=20
-        )
-        return answer.content.strip().upper() == "CONFIRM"
-
-    except TimeoutError:
-        return False
-
-
-# ==============================
-# AUTOMATIC MODERATION
-# ==============================
-
-def find_blocked_domain(content):
-    for link in URL_PATTERN.findall(content):
-        link = link.rstrip(".,!?;:")
-
-        if link.lower().startswith("www."):
-            link = "https://" + link
-
-        host = urlparse(link).hostname
-
-        if not host:
-            continue
-
-        host = host.lower().removeprefix("www.")
-
-        for domain in BLOCKED_DOMAINS:
-            if host == domain or host.endswith("." + domain):
-                return domain
-
-    return None
-
-
-def detect_violation(content):
-    if INVITE_PATTERN.search(content):
-        return "Discord invite links are not allowed."
-
-    blocked = find_blocked_domain(content)
-
-    if blocked:
-        return f"This link is prohibited: {blocked}"
-
-    normalized = re.sub(
-        r"[^a-z0-9]",
-        "",
-        content.lower()
-    )
-
-    for word in BAD_WORDS:
-        clean_word = re.sub(r"[^a-z0-9]", "", word.lower())
-
-        if clean_word and clean_word in normalized:
-            return "Inappropriate language is not allowed."
-
-    return None
 
 
 async def automatic_moderation(message):
-    # Moderators with Manage Messages are exempt.
-    if has_permission(message.author, "manage_messages"):
+    if not message.guild or message.author.bot:
         return False
 
-    violation = detect_violation(message.content)
-
-    if not violation:
+    # Admins and Manage Messages moderators can post links.
+    if (
+        message.author.guild_permissions.administrator
+        or message.author.guild_permissions.manage_messages
+    ):
         return False
 
-    try:
-        await message.delete()
+    if has_link(message.content):
+        try:
+            await message.delete()
+            await message.channel.send(
+                f"{message.author.mention}, links are not allowed here.",
+                delete_after=6
+            )
+        except discord.Forbidden:
+            print("Cannot delete link: missing permission.")
+        except discord.HTTPException as error:
+            print(f"Link filter error: {error}")
 
-        add_warning(message.guild.id, message.author.id)
+        return True
 
-        count = get_count(message.guild.id, message.author.id)
+    if has_bad_word(message.content):
+        try:
+            await message.delete()
 
-        await message.channel.send(
-            f"⚠️ {message.author.mention}\n"
-            f"Your message was removed.\n"
-            f"Reason: {violation}\n"
-            f"Warning count: **{count}**",
-            delete_after=12
-        )
+            add_warning(
+                message.guild.id,
+                message.author.id,
+                bot.user.id,
+                "Automatic language filter"
+            )
 
-    except discord.Forbidden:
-        print("Missing Manage Messages permission.")
+            await message.channel.send(
+                f"{message.author.mention}, please follow the server rules.",
+                delete_after=6
+            )
 
-    return True
+        except discord.Forbidden:
+            print("Cannot delete message: missing permission.")
+        except discord.HTTPException as error:
+            print(f"Word filter error: {error}")
+
+        return True
+
+    return False
 
 
-# ==============================
-# BOT READY
-# ==============================
+# =====================================
+# EVENTS
+# =====================================
 
 @bot.event
 async def on_ready():
+    print(f"Logged in as {bot.user}")
+
     try:
         synced = await bot.tree.sync()
-        print(f"Synced {len(synced)} slash commands.")
-    except discord.HTTPException as error:
-        print(f"Command sync error: {error}")
-
-    print(f"SZ AGENT ONLINE: {bot.user}")
+        print(f"Synced {len(synced)} commands.")
+    except Exception as error:
+        print(f"Sync error: {error}")
 
 
-# ==============================
-# HELP AND PING
-# ==============================
+@bot.event
+async def on_message(message):
+    if message.author.bot or not message.guild:
+        return
 
-@bot.tree.command(name="ping", description="Check SZ Agent status")
-async def ping(interaction: discord.Interaction):
-    await interaction.response.send_message(
-        "🟢 SZ Agent is online!"
-    )
+    if await automatic_moderation(message):
+        return
 
+    if bot.user not in message.mentions:
+        return
 
-@bot.tree.command(name="help", description="Show SZ Agent commands")
-async def help_command(interaction: discord.Interaction):
-    await interaction.response.send_message(
-        "**🛡️ SZ AGENT COMMANDS**\n\n"
-        "**Moderation**\n"
-        "`/warn` – Warn member\n"
-        "`/warnings` – Check warnings\n"
-        "`/secondchance` – Reset warnings\n"
-        "`/kick` – Kick member\n"
-        "`/ban` – Ban member\n"
-        "`/timeout` – Timeout member\n"
-        "`/untimeout` – Remove timeout\n"
-        "`/clear` – Clear messages\n"
-        "`/lock` – Lock channel\n"
-        "`/unlock` – Unlock channel\n"
-        "`/addrole` – Add role\n"
-        "`/removerole` – Remove role\n\n"
-        "**Automatic Protection**\n"
-        "• Discord invite links\n"
-        "• Configured prohibited links\n"
-        "• Configured inappropriate words\n"
-        "• Automatic delete and warning\n\n"
-        "Use `/help` to view commands."
-    )
-
-
-# ==============================
-# CLEAR
-# ==============================
-
-@bot.tree.command(name="clear", description="Clear messages")
-@app_commands.guild_only()
-@app_commands.describe(amount="Number of messages, 1 to 100")
-async def clear_slash(
-    interaction: discord.Interaction,
-    amount: app_commands.Range[int, 1, 100]
-):
-    if not has_permission(interaction.user, "manage_messages"):
-        await interaction.response.send_message(
-            "❌ You need Manage Messages permission.",
-            ephemeral=True
+    if not is_moderator(message.author):
+        await message.reply(
+            "You are not authorized to use moderation commands."
         )
         return
 
-    await interaction.response.defer(ephemeral=True)
+    content = message.content
+    content = content.replace(f"<@{bot.user.id}>", "")
+    content = content.replace(f"<@!{bot.user.id}>", "")
 
+    parts = content.strip().split()
+
+    if not parts:
+        return
+
+    command = parts[0].lower()
+
+    targets = [
+        m for m in message.mentions
+        if m.id != bot.user.id
+    ]
+
+    # PING
+    if command == "ping":
+        await message.reply("Pong! SZ Agent is online.")
+
+    # HELP
+    elif command == "help":
+        await message.reply(
+            "**SZ Agent Commands**\n"
+            "ping, help, clear, warn, warnings, secondchance,\n"
+            "kick, ban, timeout, untimeout, lock, unlock,\n"
+            "addrole, removerole, kickbot"
+        )
+
+    # CLEAR
+    elif command == "clear":
+        if not message.author.guild_permissions.manage_messages:
+            return await message.reply("Manage Messages permission required.")
+
+        if len(parts) < 2 or not parts[1].isdigit():
+            return await message.reply("Usage: @SZ Agent clear 10")
+
+        amount = min(int(parts[1]), 100)
+        deleted = await message.channel.purge(limit=amount + 1)
+
+        await message.channel.send(
+            f"Deleted {max(0, len(deleted) - 1)} messages.",
+            delete_after=5
+        )
+
+    # WARN
+    elif command == "warn":
+        if not targets:
+            return await message.reply("Usage: @SZ Agent warn @member reason")
+
+        target = targets[0]
+        reason = " ".join(parts[2:]) or "No reason provided"
+
+        add_warning(
+            message.guild.id,
+            target.id,
+            message.author.id,
+            reason
+        )
+
+        await message.reply(f"{target.mention} has been warned.")
+
+    # WARNINGS
+    elif command == "warnings":
+        if not targets:
+            return await message.reply("Usage: @SZ Agent warnings @member")
+
+        target = targets[0]
+        count = get_warnings(message.guild.id, target.id)
+
+        await message.reply(
+            f"{target.mention} has {count} warning(s)."
+        )
+
+    # SECOND CHANCE
+    elif command == "secondchance":
+        if not targets:
+            return await message.reply(
+                "Usage: @SZ Agent secondchance @member"
+            )
+
+        target = targets[0]
+        clear_warnings(message.guild.id, target.id)
+
+        await message.reply(
+            f"Warnings cleared for {target.mention}."
+        )
+
+    # KICK / BAN / TIMEOUT
+    elif command in ("kick", "ban", "timeout", "untimeout"):
+        if not targets:
+            return await message.reply(
+                f"Usage: @SZ Agent {command} @member"
+            )
+
+        target = targets[0]
+
+        if not can_manage_target(message.guild, message.author, target):
+            return await message.reply("Role hierarchy prevents this action.")
+
+        if command == "kick":
+            if not message.author.guild_permissions.kick_members:
+                return await message.reply("Kick Members permission required.")
+
+            await target.kick(reason=f"By {message.author}")
+            await message.reply(f"{target} was kicked.")
+
+        elif command == "ban":
+            if not message.author.guild_permissions.ban_members:
+                return await message.reply("Ban Members permission required.")
+
+            await target.ban(reason=f"By {message.author}")
+            await message.reply(f"{target} was banned.")
+
+        elif command == "timeout":
+            if not message.author.guild_permissions.moderate_members:
+                return await message.reply("Moderate Members permission required.")
+
+            await target.timeout(
+                timedelta(minutes=10),
+                reason=f"By {message.author}"
+            )
+            await message.reply(f"{target.mention} timed out for 10 minutes.")
+
+        elif command == "untimeout":
+            if not message.author.guild_permissions.moderate_members:
+                return await message.reply("Moderate Members permission required.")
+
+            await target.timeout(None)
+            await message.reply(f"Timeout removed for {target.mention}.")
+
+    # LOCK / UNLOCK
+    elif command in ("lock", "unlock"):
+        if not message.author.guild_permissions.manage_channels:
+            return await message.reply("Manage Channels permission required.")
+
+        overwrite = message.channel.overwrites_for(
+            message.guild.default_role
+        )
+
+        overwrite.send_messages = False if command == "lock" else None
+
+        await message.channel.set_permissions(
+            message.guild.default_role,
+            overwrite=overwrite
+        )
+
+        await message.reply(f"Channel {command}ed.")
+
+    # ADDROLE / REMOVEROLE
+    elif command in ("addrole", "removerole"):
+        if not message.author.guild_permissions.manage_roles:
+            return await message.reply("Manage Roles permission required.")
+
+        if not targets or not message.role_mentions:
+            return await message.reply(
+                f"Usage: @SZ Agent {command} @member @role"
+            )
+
+        target = targets[0]
+        role = message.role_mentions[0]
+
+        if role >= message.guild.me.top_role:
+            return await message.reply("My role is too low.")
+
+        if role >= message.author.top_role:
+            return await message.reply("Your role is too low.")
+
+        if command == "addrole":
+            await target.add_roles(role)
+            await message.reply(f"Added {role.name} to {target.mention}.")
+        else:
+            await target.remove_roles(role)
+            await message.reply(f"Removed {role.name} from {target.mention}.")
+
+    # KICK BOT
+    elif command == "kickbot":
+        if not message.author.guild_permissions.administrator:
+            return await message.reply("Administrator permission required.")
+
+        if not targets:
+            return await message.reply("Usage: @SZ Agent kickbot @bot")
+
+        target = targets[0]
+
+        if not target.bot:
+            return await message.reply("That member is not a bot.")
+
+        if not can_manage_target(message.guild, message.author, target):
+            return await message.reply("Role hierarchy prevents this action.")
+
+        await target.kick(reason=f"Removed by {message.author}")
+        await message.reply(f"Bot {target.name} has been removed.")
+
+
+# =====================================
+# SLASH COMMANDS
+# =====================================
+
+@bot.tree.command(name="ping", description="Check bot status")
+async def slash_ping(interaction: discord.Interaction):
+    await respond(interaction, "Pong! SZ Agent is online.", False)
+
+
+@bot.tree.command(name="help", description="Show commands")
+async def slash_help(interaction: discord.Interaction):
+    await respond(
+        interaction,
+        "Commands: /ping /help /clear /warn /warnings "
+        "/secondchance /kick /ban /timeout /untimeout "
+        "/lock /unlock /addrole /removerole /kickbot"
+    )
+
+
+@bot.tree.command(name="clear", description="Delete messages")
+async def slash_clear(
+    interaction: discord.Interaction,
+    amount: app_commands.Range[int, 1, 100]
+):
+    if not interaction.user.guild_permissions.manage_messages:
+        return await respond(interaction, "Not authorized.")
+
+    await interaction.response.defer(ephemeral=True)
     deleted = await interaction.channel.purge(limit=amount)
 
     await interaction.followup.send(
-        f"🧹 Cleared {len(deleted)} messages.",
+        f"Deleted {len(deleted)} messages.",
         ephemeral=True
     )
 
 
-# ==============================
-# WARNINGS
-# ==============================
-
 @bot.tree.command(name="warn", description="Warn a member")
-@app_commands.guild_only()
-async def warn_slash(
+async def slash_warn(
     interaction: discord.Interaction,
     member: discord.Member,
     reason: str = "No reason provided"
 ):
-    if not await slash_check(
-        interaction, member, "moderate_members"
-    ):
-        return
+    if not is_moderator(interaction.user):
+        return await respond(interaction, "Not authorized.")
 
-    add_warning(interaction.guild.id, member.id)
-
-    await interaction.response.send_message(
-        f"⚠️ {member.mention} received a warning.\n"
-        f"Reason: {reason}\n"
-        f"Total warnings: {get_count(interaction.guild.id, member.id)}"
+    add_warning(
+        interaction.guild.id,
+        member.id,
+        interaction.user.id,
+        reason
     )
+    await respond(interaction, f"{member.mention} has been warned.")
 
 
 @bot.tree.command(name="warnings", description="Check member warnings")
-@app_commands.guild_only()
-async def warnings_slash(
+async def slash_warnings(
     interaction: discord.Interaction,
     member: discord.Member
 ):
-    if not has_permission(interaction.user, "moderate_members"):
-        await interaction.response.send_message(
-            "❌ Missing Moderate Members permission.",
-            ephemeral=True
-        )
-        return
+    if not is_moderator(interaction.user):
+        return await respond(interaction, "Not authorized.")
 
-    await interaction.response.send_message(
-        f"📋 {member.mention} has "
-        f"{get_count(interaction.guild.id, member.id)} warning(s)."
-    )
+    count = get_warnings(interaction.guild.id, member.id)
+    await respond(interaction, f"{member.mention} has {count} warning(s).")
 
 
-@bot.tree.command(name="secondchance", description="Reset member warnings")
-@app_commands.guild_only()
-async def secondchance_slash(
+@bot.tree.command(name="secondchance", description="Clear warnings")
+async def slash_secondchance(
     interaction: discord.Interaction,
     member: discord.Member
 ):
-    if not await slash_check(
-        interaction, member, "moderate_members"
-    ):
-        return
+    if not is_moderator(interaction.user):
+        return await respond(interaction, "Not authorized.")
 
-    reset_warning(interaction.guild.id, member.id)
+    clear_warnings(interaction.guild.id, member.id)
+    await respond(interaction, f"Warnings cleared for {member.mention}.")
 
-    await interaction.response.send_message(
-        f"✅ Warnings reset for {member.mention}."
-    )
-
-
-# ==============================
-# KICK AND BAN
-# ==============================
 
 @bot.tree.command(name="kick", description="Kick a member")
-@app_commands.guild_only()
-async def kick_slash(
+async def slash_kick(
     interaction: discord.Interaction,
     member: discord.Member,
-    reason: str = "SZ Agent moderation"
+    reason: str = "No reason provided"
 ):
-    if not await slash_check(interaction, member, "kick_members"):
-        return
+    actor = interaction.user
+
+    if not actor.guild_permissions.kick_members:
+        return await respond(interaction, "Kick Members permission required.")
+
+    if not can_manage_target(interaction.guild, actor, member):
+        return await respond(interaction, "Role hierarchy prevents this action.")
 
     await member.kick(reason=reason)
-
-    await interaction.response.send_message(
-        f"👢 {member.mention} was kicked."
-    )
+    await respond(interaction, f"{member} was kicked.")
 
 
 @bot.tree.command(name="ban", description="Ban a member")
-@app_commands.guild_only()
-async def ban_slash(
+async def slash_ban(
     interaction: discord.Interaction,
     member: discord.Member,
-    reason: str = "SZ Agent moderation"
+    reason: str = "No reason provided"
 ):
-    if not await slash_check(interaction, member, "ban_members"):
-        return
+    actor = interaction.user
+
+    if not actor.guild_permissions.ban_members:
+        return await respond(interaction, "Ban Members permission required.")
+
+    if not can_manage_target(interaction.guild, actor, member):
+        return await respond(interaction, "Role hierarchy prevents this action.")
 
     await member.ban(reason=reason)
+    await respond(interaction, f"{member} was banned.")
 
-    await interaction.response.send_message(
-        f"🔨 {member.mention} was banned."
-    )
-
-
-# ==============================
-# TIMEOUT
-# ==============================
 
 @bot.tree.command(name="timeout", description="Timeout a member")
-@app_commands.guild_only()
-@app_commands.describe(minutes="Duration in minutes, 1 to 40320")
-async def timeout_slash(
+async def slash_timeout(
     interaction: discord.Interaction,
     member: discord.Member,
     minutes: app_commands.Range[int, 1, 40320]
 ):
-    if not await slash_check(
-        interaction, member, "moderate_members"
-    ):
-        return
+    actor = interaction.user
 
-    await member.timeout(
-        timedelta(minutes=minutes),
-        reason="SZ Agent moderation"
-    )
+    if not actor.guild_permissions.moderate_members:
+        return await respond(interaction, "Moderate Members permission required.")
 
-    await interaction.response.send_message(
-        f"⏳ {member.mention} timed out for {minutes} minutes."
-    )
+    if not can_manage_target(interaction.guild, actor, member):
+        return await respond(interaction, "Role hierarchy prevents this action.")
+
+    await member.timeout(timedelta(minutes=minutes))
+    await respond(interaction, f"{member.mention} timed out for {minutes} minutes.")
 
 
-@bot.tree.command(name="untimeout", description="Remove member timeout")
-@app_commands.guild_only()
-async def untimeout_slash(
+@bot.tree.command(name="untimeout", description="Remove timeout")
+async def slash_untimeout(
     interaction: discord.Interaction,
     member: discord.Member
 ):
-    if not await slash_check(
-        interaction, member, "moderate_members"
-    ):
-        return
+    actor = interaction.user
 
-    await member.timeout(
-        None,
-        reason="SZ Agent - Timeout removed"
-    )
+    if not actor.guild_permissions.moderate_members:
+        return await respond(interaction, "Moderate Members permission required.")
 
-    await interaction.response.send_message(
-        f"✅ Timeout removed from {member.mention}."
-    )
+    if not can_manage_target(interaction.guild, actor, member):
+        return await respond(interaction, "Role hierarchy prevents this action.")
 
+    await member.timeout(None)
+    await respond(interaction, f"Timeout removed for {member.mention}.")
 
-# ==============================
-# CHANNEL LOCK AND UNLOCK
-# ==============================
 
 @bot.tree.command(name="lock", description="Lock this channel")
-@app_commands.guild_only()
-async def lock_slash(interaction: discord.Interaction):
-    if not has_permission(interaction.user, "manage_channels"):
-        await interaction.response.send_message(
-            "❌ Missing Manage Channels permission.",
-            ephemeral=True
-        )
-        return
+async def slash_lock(interaction: discord.Interaction):
+    if not interaction.user.guild_permissions.manage_channels:
+        return await respond(interaction, "Manage Channels permission required.")
 
     overwrite = interaction.channel.overwrites_for(
         interaction.guild.default_role
@@ -540,19 +574,13 @@ async def lock_slash(interaction: discord.Interaction):
         interaction.guild.default_role,
         overwrite=overwrite
     )
-
-    await interaction.response.send_message("🔒 Channel locked.")
+    await respond(interaction, "Channel locked.")
 
 
 @bot.tree.command(name="unlock", description="Unlock this channel")
-@app_commands.guild_only()
-async def unlock_slash(interaction: discord.Interaction):
-    if not has_permission(interaction.user, "manage_channels"):
-        await interaction.response.send_message(
-            "❌ Missing Manage Channels permission.",
-            ephemeral=True
-        )
-        return
+async def slash_unlock(interaction: discord.Interaction):
+    if not interaction.user.guild_permissions.manage_channels:
+        return await respond(interaction, "Manage Channels permission required.")
 
     overwrite = interaction.channel.overwrites_for(
         interaction.guild.default_role
@@ -563,346 +591,71 @@ async def unlock_slash(interaction: discord.Interaction):
         interaction.guild.default_role,
         overwrite=overwrite
     )
-
-    await interaction.response.send_message("🔓 Channel unlocked.")
-
-
-# ==============================
-# ROLE MANAGEMENT
-# ==============================
-
-async def role_action(interaction, member, role, add):
-    actor = interaction.user
-    guild = interaction.guild
-    me = guild.me
-
-    if not has_permission(actor, "manage_roles"):
-        await interaction.response.send_message(
-            "❌ Missing Manage Roles permission.",
-            ephemeral=True
-        )
-        return
-
-    if (
-        me is None
-        or role.is_default()
-        or role.managed
-        or role >= me.top_role
-        or member.top_role >= me.top_role
-        or (actor != guild.owner and role >= actor.top_role)
-        or (actor != guild.owner and member.top_role >= actor.top_role)
-    ):
-        await interaction.response.send_message(
-            "❌ Role hierarchy prevents this action.",
-            ephemeral=True
-        )
-        return
-
-    if add:
-        await member.add_roles(role)
-        result = "Added"
-    else:
-        await member.remove_roles(role)
-        result = "Removed"
-
-    await interaction.response.send_message(
-        f"✅ {result} **{role.name}** "
-        f"{'to' if add else 'from'} {member.mention}."
-    )
+    await respond(interaction, "Channel unlocked.")
 
 
 @bot.tree.command(name="addrole", description="Give a role to a member")
-@app_commands.guild_only()
-async def addrole_slash(
+async def slash_addrole(
     interaction: discord.Interaction,
     member: discord.Member,
     role: discord.Role
 ):
-    await role_action(interaction, member, role, True)
+    actor = interaction.user
+
+    if not actor.guild_permissions.manage_roles:
+        return await respond(interaction, "Manage Roles permission required.")
+
+    if role >= actor.top_role or role >= interaction.guild.me.top_role:
+        return await respond(interaction, "Role hierarchy prevents this action.")
+
+    await member.add_roles(role)
+    await respond(interaction, f"Added {role.name} to {member.mention}.")
 
 
-@bot.tree.command(name="removerole", description="Remove a role from a member")
-@app_commands.guild_only()
-async def removerole_slash(
+@bot.tree.command(name="removerole", description="Remove a role")
+async def slash_removerole(
     interaction: discord.Interaction,
     member: discord.Member,
     role: discord.Role
 ):
-    await role_action(interaction, member, role, False)
+    actor = interaction.user
+
+    if not actor.guild_permissions.manage_roles:
+        return await respond(interaction, "Manage Roles permission required.")
+
+    if role >= actor.top_role or role >= interaction.guild.me.top_role:
+        return await respond(interaction, "Role hierarchy prevents this action.")
+
+    await member.remove_roles(role)
+    await respond(interaction, f"Removed {role.name} from {member.mention}.")
 
 
-# ==============================
-# MENTION COMMANDS + AUTO MODERATION
-# ==============================
+@bot.tree.command(name="kickbot", description="Remove a bot from the server")
+async def slash_kickbot(
+    interaction: discord.Interaction,
+    member: discord.Member
+):
+    actor = interaction.user
 
-@bot.event
-async def on_message(message):
-    if message.author.bot:
-        return
+    if not actor.guild_permissions.administrator:
+        return await respond(interaction, "Administrator permission required.")
 
-    if not message.guild:
-        await bot.process_commands(message)
-        return
+    if not member.bot:
+        return await respond(interaction, "That member is not a bot.")
 
-    # Automatic link and profanity protection.
-    if await automatic_moderation(message):
-        return
+    if member.id == bot.user.id:
+        return await respond(interaction, "I cannot kick myself.")
 
-    # Mention commands.
-    if not bot.user or bot.user not in message.mentions:
-        await bot.process_commands(message)
-        return
+    if member.top_role >= interaction.guild.me.top_role:
+        return await respond(interaction, "My role is too low.")
 
-    text = re.sub(
-        r"<@!?\d+>",
-        "",
-        message.content
-    ).strip().lower()
-
-    words = text.split()
-
-    if not words:
-        await message.reply(
-            "Hello! I'm SZ Agent. Use `/help` to see commands."
-        )
-        return
-
-    action = words[0]
-
-    if len(words) > 1 and words[:2] == ["second", "chance"]:
-        action = "secondchance"
-
-    if "timeout" in words and any(
-        word in words
-        for word in ("tanggalin", "alisin", "remove", "untimeout")
-    ):
-        action = "untimeout"
-
-    if action == "warning":
-        action = "warn"
-
-    if action in ("clear", "clean", "cleaning"):
-        if not has_permission(message.author, "manage_messages"):
-            await message.reply(
-                "❌ You need Manage Messages permission."
-            )
-            return
-
-        amount = 10
-
-        for word in words:
-            if word.isdigit():
-                amount = max(1, min(int(word), 100))
-                break
-
-        if not await confirm(message, f"clear {amount} messages"):
-            await message.reply("Cancelled.")
-            return
-
-        deleted = await message.channel.purge(limit=amount + 1)
-
-        await message.channel.send(
-            f"🧹 Cleared {max(0, len(deleted) - 1)} messages.",
-            delete_after=5
-        )
-        return
-
-    if action in ("lock", "unlock"):
-        if not has_permission(message.author, "manage_channels"):
-            await message.reply(
-                "❌ You need Manage Channels permission."
-            )
-            return
-
-        overwrite = message.channel.overwrites_for(
-            message.guild.default_role
-        )
-
-        overwrite.send_messages = (
-            False if action == "lock" else None
-        )
-
-        await message.channel.set_permissions(
-            message.guild.default_role,
-            overwrite=overwrite
-        )
-
-        await message.reply(
-            "🔒 Channel locked."
-            if action == "lock"
-            else "🔓 Channel unlocked."
-        )
-        return
-
-    target = get_target(message)
-
-    target_actions = (
-        "kick", "ban", "timeout", "untimeout",
-        "warn", "warnings", "secondchance",
-        "addrole", "removerole"
-    )
-
-    if action in target_actions and target is None:
-        await message.reply(
-            "❌ Please mention the member too."
-        )
-        return
-
-    if action in ("kick", "ban"):
-        permission = (
-            "kick_members"
-            if action == "kick"
-            else "ban_members"
-        )
-
-        if not await moderate_check(message, target, permission):
-            return
-
-        if not await confirm(message, f"{action} {target}"):
-            await message.reply("Cancelled.")
-            return
-
-        if action == "kick":
-            await target.kick(
-                reason="SZ Agent moderator command"
-            )
-        else:
-            await target.ban(
-                reason="SZ Agent moderator command"
-            )
-
-        await message.reply(
-            f"✅ {target.mention} has been {action}ed."
-        )
-        return
-
-    if action == "timeout":
-        if not await moderate_check(
-            message, target, "moderate_members"
-        ):
-            return
-
-        minutes = 10
-
-        for word in words:
-            if word.isdigit():
-                minutes = max(1, min(int(word), 40320))
-                break
-
-        await target.timeout(
-            timedelta(minutes=minutes),
-            reason="SZ Agent moderator command"
-        )
-
-        await message.reply(
-            f"⏳ {target.mention} timed out for {minutes} minutes."
-        )
-        return
-
-    if action == "untimeout":
-        if not await moderate_check(
-            message, target, "moderate_members"
-        ):
-            return
-
-        await target.timeout(
-            None,
-            reason="SZ Agent - Timeout removed"
-        )
-
-        await message.reply(
-            f"✅ Timeout removed from {target.mention}."
-        )
-        return
-
-    if action in ("warn", "warnings", "secondchance"):
-        if not await moderate_check(
-            message, target, "moderate_members"
-        ):
-            return
-
-        if action == "warn":
-            add_warning(message.guild.id, target.id)
-
-            await message.reply(
-                f"⚠️ {target.mention} received a warning. "
-                f"Total: {get_count(message.guild.id, target.id)}."
-            )
-
-        elif action == "warnings":
-            await message.reply(
-                f"📋 {target.mention} has "
-                f"{get_count(message.guild.id, target.id)} warning(s)."
-            )
-
-        else:
-            reset_warning(message.guild.id, target.id)
-
-            await message.reply(
-                f"✅ Warnings reset for {target.mention}."
-            )
-
-        return
-
-    if action in ("addrole", "removerole"):
-        if not has_permission(message.author, "manage_roles"):
-            await message.reply(
-                "❌ You need Manage Roles permission."
-            )
-            return
-
-        if not message.role_mentions:
-            await message.reply(
-                "Mention the member and the role."
-            )
-            return
-
-        role = message.role_mentions[0]
-        me = message.guild.me
-
-        if (
-            me is None
-            or role.is_default()
-            or role.managed
-            or role >= me.top_role
-            or target.top_role >= me.top_role
-            or (
-                message.author != message.guild.owner
-                and role >= message.author.top_role
-            )
-            or (
-                message.author != message.guild.owner
-                and target.top_role >= message.author.top_role
-            )
-        ):
-            await message.reply(
-                "❌ Role hierarchy prevents this action."
-            )
-            return
-
-        if action == "addrole":
-            await target.add_roles(role)
-
-            await message.reply(
-                f"✅ Added **{role.name}** to {target.mention}."
-            )
-        else:
-            await target.remove_roles(role)
-
-            await message.reply(
-                f"✅ Removed **{role.name}** from {target.mention}."
-            )
-
-        return
-
-    await message.reply(
-        "I can follow preset commands without paid AI. "
-        "Use `/help` to see available commands."
-    )
+    await member.kick(reason=f"Removed by {actor}")
+    await respond(interaction, f"Bot {member.name} has been removed.")
 
 
-# ==============================
+# =====================================
 # START BOT
-# ==============================
+# =====================================
 
 bot.run(TOKEN)
+
