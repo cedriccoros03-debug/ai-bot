@@ -1,4 +1,4 @@
 
 discord.py
-openai
-python-dotenv
+google-gena
+i
