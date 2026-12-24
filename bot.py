@@ -12,120 +12,223 @@ from discord.ext import commands
 from discord import app_commands
 from google import genai
 
-# ================= CONFIG =================
+# =====================================
+# CONFIG
+# =====================================
 
 TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 GEMINI_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 OWNER_ID = int(os.getenv("OWNER_USER_ID", "0"))
+DATABASE_PATH = os.getenv("DATABASE_PATH", "sz_admin.sqlite3")
 LOG_CHANNEL_NAME = os.getenv("LOG_CHANNEL_NAME", "moderation-logs")
-
-GEMINI_MODEL = os.getenv(
-    "GEMINI_MODEL", "gemini-2.5-flash"
-)
-
-ALLOWED_DOMAINS = [
-    x.strip().lower()
-    for x in os.getenv("ALLOWED_LINK_DOMAINS", "").split(",")
-    if x.strip()
-]
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
 BAD_WORDS = [
     x.strip().lower()
-    for x in os.getenv("BAD_WORDS", "").split(",")
-    if x.strip()
+    for x in os.getenv("BAD_WORDS", "").split(",") if x.strip()
 ]
 
-if not TOKEN:
-    raise RuntimeError("Missing DISCORD_TOKEN")
+if not TOKEN or not OWNER_ID:
+    raise RuntimeError("Missing DISCORD_TOKEN or OWNER_USER_ID")
 
 if not GEMINI_KEY:
     raise RuntimeError("Missing GEMINI_API_KEY")
 
 ai = genai.Client(api_key=GEMINI_KEY)
 
-# ================= DATABASE =================
+# =====================================
+# DATABASE
+# =====================================
 
-db = sqlite3.connect("sz_admin.sqlite3")
-db.execute("""
+db = sqlite3.connect(DATABASE_PATH, check_same_thread=False)
+db.execute("PRAGMA journal_mode=WAL")
+
+db.executescript("""
 CREATE TABLE IF NOT EXISTS warnings (
-    guild_id INTEGER,
-    user_id INTEGER,
-    count INTEGER DEFAULT 0,
-    PRIMARY KEY (guild_id, user_id)
-)
-""")
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    moderator_id INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 
-db.execute("""
-CREATE TABLE IF NOT EXISTS ai_access (
-    guild_id INTEGER,
-    user_id INTEGER,
+CREATE TABLE IF NOT EXISTS authorized_users (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    added_by INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
     PRIMARY KEY (guild_id, user_id)
-)
-""")
+);
 
+CREATE TABLE IF NOT EXISTS picture_users (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    added_by INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS ai_users (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    added_by INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+);
+""")
 db.commit()
 
-def get_warnings(guild_id, user_id):
-    row = db.execute(
-        "SELECT count FROM warnings WHERE guild_id=? AND user_id=?",
-        (guild_id, user_id)
-    ).fetchone()
-    return row[0] if row else 0
-
-def add_warning(guild_id, user_id):
-    count = get_warnings(guild_id, user_id) + 1
-    db.execute("""
-    INSERT OR REPLACE INTO warnings
-    (guild_id, user_id, count) VALUES (?, ?, ?)
-    """, (guild_id, user_id, count))
-    db.commit()
-    return count
-
-# ================= BOT =================
+# =====================================
+# BOT SETUP
+# =====================================
 
 intents = discord.Intents.default()
-intents.message_content = True
+intents.guilds = True
 intents.members = True
 intents.messages = True
+intents.message_content = True
+intents.moderation = True
 
-bot = commands.Bot(command_prefix="!", intents=intents)
+bot = commands.Bot(
+    command_prefix="!",
+    intents=intents,
+    help_command=None
+)
 
-spam_tracker = defaultdict(deque)
-picture_access = set()
+# =====================================
+# ACCESS SYSTEM
+# =====================================
 
 def is_owner(user):
     return user.id == OWNER_ID
 
-def is_admin(user):
-    return user.guild_permissions.administrator or is_owner(user)
 
-async def log_action(guild, message):
+def is_authorized(guild_id, user_id):
+    if user_id == OWNER_ID:
+        return True
+
+    return db.execute(
+        "SELECT 1 FROM authorized_users WHERE guild_id=? AND user_id=?",
+        (guild_id, user_id)
+    ).fetchone() is not None
+
+
+def is_ai_allowed(guild_id, user_id):
+    if user_id == OWNER_ID:
+        return True
+
+    return db.execute(
+        "SELECT 1 FROM ai_users WHERE guild_id=? AND user_id=?",
+        (guild_id, user_id)
+    ).fetchone() is not None
+
+
+async def check_access(interaction):
+    if not interaction.guild:
+        await interaction.response.send_message(
+            "This command only works inside a server."
+        )
+        return False
+
+    if not is_authorized(interaction.guild.id, interaction.user.id):
+        await interaction.response.send_message(
+            "❌ You are not authorized to use Assistant Admin."
+        )
+        return False
+
+    return True
+
+
+async def owner_only(interaction):
+    if not is_owner(interaction.user):
+        await interaction.response.send_message(
+            "❌ Only the bot owner can use this command."
+        )
+        return False
+
+    return True
+
+
+async def public_reply(interaction, content):
+    if interaction.response.is_done():
+        await interaction.followup.send(content)
+    else:
+        await interaction.response.send_message(content)
+
+
+# =====================================
+# LOGGING
+# =====================================
+
+async def log_action(guild, content):
     if not guild:
         return
+
     channel = discord.utils.get(
-        guild.text_channels, name=LOG_CHANNEL_NAME
+        guild.text_channels,
+        name=LOG_CHANNEL_NAME
     )
+
     if channel:
         try:
-            await channel.send(message)
+            await channel.send(content)
         except discord.HTTPException:
             pass
 
-async def warn_member(member, reason):
-    count = add_warning(member.guild.id, member.id)
 
-    await log_action(
-        member.guild,
-        f"⚠️ {member.mention} received warning #{count}. Reason: {reason}"
+# =====================================
+# WARNING SYSTEM
+# =====================================
+
+def get_warning_count(guild_id, user_id):
+    return db.execute(
+        "SELECT COUNT(*) FROM warnings WHERE guild_id=? AND user_id=?",
+        (guild_id, user_id)
+    ).fetchone()[0]
+
+
+def clear_warnings(guild_id, user_id):
+    db.execute(
+        "DELETE FROM warnings WHERE guild_id=? AND user_id=?",
+        (guild_id, user_id)
+    )
+    db.commit()
+
+
+async def apply_warning(guild, member, moderator, reason):
+    db.execute(
+        """
+        INSERT INTO warnings
+        (guild_id, user_id, moderator_id, reason, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (
+            guild.id,
+            member.id,
+            moderator.id,
+            reason,
+            discord.utils.utcnow().isoformat()
+        )
+    )
+    db.commit()
+
+    count = get_warning_count(guild.id, member.id)
+
+    result = (
+        f"⚠️ {member.mention} received a warning.\n"
+        f"Reason: {reason}\n"
+        f"Warnings: **{count}/4**"
     )
 
-    try:
-        await member.send(
-            f"You received warning #{count} in {member.guild.name}. "
-            f"Reason: {reason}"
-        )
-    except discord.HTTPException:
-        pass
+    await log_action(
+        guild,
+        f"⚠️ **WARNING**\n"
+        f"Member: {member.mention}\n"
+        f"Moderator: {moderator.mention}\n"
+        f"Reason: {reason}\n"
+        f"Warnings: {count}/4"
+    )
 
     if count >= 4:
         try:
@@ -133,304 +236,964 @@ async def warn_member(member, reason):
                 timedelta(hours=24),
                 reason="Reached four warnings"
             )
+            result += "\n🔇 Automatic timeout: **24 hours**"
+
             await log_action(
-                member.guild,
-                f"🔇 {member.mention} timed out for 24 hours."
+                guild,
+                f"🔇 {member.mention} automatically timed out for 24 hours."
             )
-        except discord.HTTPException:
-            pass
 
-# ================= AUTOMOD =================
+        except discord.Forbidden:
+            result += "\n❌ Could not timeout member. Check bot permissions."
 
-URL_PATTERN = re.compile(
-    r"https?://[^\s<>]+|www\.[^\s<>]+",
-    re.IGNORECASE
-)
+    return result
 
-INVITE_PATTERN = re.compile(
-    r"(discord\.gg/|discord\.com/invite/)",
-    re.IGNORECASE
-)
 
-def allowed_link(url):
-    if INVITE_PATTERN.search(url):
+def can_moderate(guild, member):
+    if member.id in (OWNER_ID, guild.owner_id):
         return False
 
-    if not ALLOWED_DOMAINS:
+    if guild.me and member.top_role >= guild.me.top_role:
         return False
 
-    clean = url.lower().replace("https://", "").replace("http://", "")
-    host = clean.split("/")[0].split(":")[0]
+    return True
+
+
+# =====================================
+# PICTURE PERMISSIONS
+# =====================================
+
+def picture_allowed(guild_id, user_id):
+    if user_id == OWNER_ID:
+        return True
+
+    return db.execute(
+        "SELECT 1 FROM picture_users WHERE guild_id=? AND user_id=?",
+        (guild_id, user_id)
+    ).fetchone() is not None
+
+
+# =====================================
+# AUTOMOD
+# =====================================
+
+spam_tracker = defaultdict(deque)
+spam_warning_time = {}
+
+SPAM_LIMIT = 3
+SPAM_SECONDS = 8
+
+
+def is_blocked_link(text):
+    pattern = (
+        r"https?://[^\s<>()]+"
+        r"|www\.[^\s<>()]+"
+        r"|discord\.gg/[^\s<>()]*"
+        r"|discord(?:app)?\.com/invite/[^\s<>()]*"
+        r"|(?<![@\w])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}(?:/[^\s<>()]*)?"
+    )
+
+    return bool(re.search(pattern, text, re.IGNORECASE))
+
+
+def has_bad_word(text):
+    lowered = text.lower()
 
     return any(
-        host == domain or host.endswith("." + domain)
-        for domain in ALLOWED_DOMAINS
+        re.search(
+            r"(?<!\w)" + re.escape(word) + r"(?!\w)",
+            lowered
+        )
+        for word in BAD_WORDS
     )
+
+
+async def delete_and_warn(message, reason, notice):
+    try:
+        await message.delete()
+    except discord.Forbidden:
+        await log_action(
+            message.guild,
+            "❌ Bot cannot delete a message. Check Manage Messages permission."
+        )
+        return
+    except discord.NotFound:
+        return
+    except discord.HTTPException:
+        return
+
+    result = await apply_warning(
+        message.guild,
+        message.author,
+        bot.user,
+        reason
+    )
+
+    try:
+        await message.channel.send(
+            f"{notice}\n{result}",
+            delete_after=12
+        )
+    except discord.HTTPException:
+        pass
+
 
 async def moderate_message(message):
     if not message.guild or message.author.bot:
         return
 
-    if is_admin(message.author):
+    # Attachment protection
+    if message.attachments and not picture_allowed(
+        message.guild.id, message.author.id
+    ):
+        await delete_and_warn(
+            message,
+            "Unauthorized picture or file attachment",
+            f"🖼️ {message.author.mention}, pictures/files are not allowed for you."
+        )
         return
 
-    reason = None
+    # Website and Discord invite protection
+    if is_blocked_link(message.content):
+        await delete_and_warn(
+            message,
+            "Posting links or Discord invites",
+            f"🚫 {message.author.mention}, links and invites are not allowed."
+        )
+        return
 
-    if message.reference and message.reference.message_id:
-        reason = "Forwarded messages are not allowed"
+    # Forwarded messages
+    if getattr(message, "message_snapshots", None):
+        await delete_and_warn(
+            message,
+            "Forwarded messages are not allowed",
+            f"🚫 {message.author.mention}, forwarded messages are not allowed."
+        )
+        return
 
-    elif INVITE_PATTERN.search(message.content):
-        reason = "Discord invites are not allowed"
+    # Bad words
+    if has_bad_word(message.content):
+        await delete_and_warn(
+            message,
+            "Prohibited language",
+            f"⚠️ {message.author.mention}, please follow the server rules."
+        )
+        return
 
-    else:
-        links = URL_PATTERN.findall(message.content)
-        if any(not allowed_link(link) for link in links):
-            reason = "Unauthorized link"
+    # Spam detection
+    key = (message.guild.id, message.author.id)
+    now = time.monotonic()
 
-    if not reason and BAD_WORDS:
-        words = re.findall(r"\b\w+\b", message.content.lower())
-        if any(word in BAD_WORDS for word in words):
-            reason = "Prohibited language"
+    queue = spam_tracker[key]
+    queue.append((now, message))
 
-    if not reason:
-        now = time.monotonic()
-        key = (message.guild.id, message.author.id)
-        history = spam_tracker[key]
-        history.append(now)
+    while queue and now - queue[0][0] > SPAM_SECONDS:
+        queue.popleft()
 
-        while history and now - history[0] > 8:
-            history.popleft()
+    if len(queue) >= SPAM_LIMIT:
+        spam_messages = list(queue)
+        queue.clear()
 
-        if len(history) >= 3:
-            reason = "Spam detected"
-            history.clear()
+        for _, spam_message in spam_messages:
+            try:
+                await spam_message.delete()
+            except discord.HTTPException:
+                pass
 
-    if not reason and message.attachments:
-        if message.author.id not in picture_access:
-            reason = "Picture permission not granted"
+        previous = spam_warning_time.get(key, 0)
 
-    if reason:
-        try:
-            await message.delete()
-        except discord.HTTPException:
-            pass
+        if now - previous >= 10:
+            spam_warning_time[key] = now
 
-        await warn_member(message.author, reason)
+            result = await apply_warning(
+                message.guild,
+                message.author,
+                bot.user,
+                "Automatic warning: message spam"
+            )
 
-# ================= AI =================
+            try:
+                await message.channel.send(
+                    f"🚨 {message.author.mention}, spam detected.\n{result}",
+                    delete_after=12
+                )
+            except discord.HTTPException:
+                pass
+
+
+# =====================================
+# GEMINI AI
+# =====================================
 
 async def ask_gemini(prompt):
-    def generate():
-        return ai.models.generate_content(
+    try:
+        response = await asyncio.to_thread(
+            ai.models.generate_content,
             model=GEMINI_MODEL,
             contents=prompt
         )
 
-    response = await asyncio.to_thread(generate)
-    return response.text or "No response received."
+        answer = getattr(response, "text", None)
 
-# ================= EVENTS =================
+        if not answer:
+            return "The AI returned an empty response. Please try again."
 
-@bot.event
-async def on_ready():
-    try:
-        synced = await bot.tree.sync()
-        print(f"Synced {len(synced)} commands")
+        return answer[:6000]
+
     except Exception as error:
-        print("Sync error:", error)
+        print("GEMINI ERROR:", repr(error))
+        return "May problema sa AI service ngayon. Subukan ulit mamaya."
 
-    print(f"Bot online: {bot.user}")
+
+# =====================================
+# NATURAL ADMIN COMMANDS
+# Example: @Bot warning @Member
+# =====================================
+
+async def natural_command(message):
+    if not message.guild:
+        return False
+
+    if not is_authorized(message.guild.id, message.author.id):
+        return False
+
+    content = message.content
+
+    content = content.replace(f"<@{bot.user.id}>", "")
+    content = content.replace(f"<@!{bot.user.id}>", "")
+    content = content.strip()
+
+    parts = content.split()
+
+    if not parts:
+        return False
+
+    command = parts[0].lower()
+
+    member = next(
+        (m for m in message.mentions if m.id != bot.user.id),
+        None
+    )
+
+    if command in ("warn", "warning"):
+        if not member:
+            await message.channel.send("Usage: `@Bot warning @member`")
+            return True
+
+        if not can_moderate(message.guild, member):
+            await message.channel.send("❌ Cannot warn this member.")
+            return True
+
+        result = await apply_warning(
+            message.guild,
+            member,
+            message.author,
+            "Warning from Assistant Admin"
+        )
+
+        await message.channel.send(result)
+        return True
+
+    if command in ("kick", "ban"):
+        if not member:
+            await message.channel.send(f"Usage: `@Bot {command} @member`")
+            return True
+
+        if not can_moderate(message.guild, member):
+            await message.channel.send("❌ Cannot moderate this member.")
+            return True
+
+        try:
+            if command == "kick":
+                await member.kick(
+                    reason=f"Assistant Admin by {message.author}"
+                )
+                result = f"👢 {member} has been kicked."
+            else:
+                await member.ban(
+                    reason=f"Assistant Admin by {message.author}"
+                )
+                result = f"🔨 {member} has been banned."
+
+            await message.channel.send(result)
+            await log_action(message.guild, result)
+
+        except discord.Forbidden:
+            await message.channel.send("❌ Missing bot permission.")
+
+        return True
+
+    if command in ("mute", "timeout"):
+        if not member:
+            await message.channel.send("Usage: `@Bot mute @member 60`")
+            return True
+
+        if not can_moderate(message.guild, member):
+            await message.channel.send("❌ Cannot timeout this member.")
+            return True
+
+        try:
+            minutes = int(parts[2]) if len(parts) > 2 else 60
+            minutes = max(1, min(minutes, 40320))
+        except ValueError:
+            minutes = 60
+
+        try:
+            await member.timeout(
+                timedelta(minutes=minutes),
+                reason=f"Assistant Admin by {message.author}"
+            )
+
+            await message.channel.send(
+                f"🔇 {member.mention} timed out for {minutes} minutes."
+            )
+
+        except discord.Forbidden:
+            await message.channel.send("❌ Missing timeout permission.")
+
+        return True
+
+    if command == "secondchance":
+        if not is_owner(message.author):
+            await message.channel.send("❌ Only the owner can use secondchance.")
+            return True
+
+        if not member:
+            await message.channel.send("Usage: `@Bot secondchance @member`")
+            return True
+
+        clear_warnings(message.guild.id, member.id)
+
+        try:
+            await member.timeout(None, reason="Second chance")
+        except discord.HTTPException:
+            pass
+
+        await message.channel.send(
+            f"💜 {member.mention} received a second chance. Warnings cleared."
+        )
+        return True
+
+    if command in ("lock", "unlock"):
+        channel = (
+            message.channel_mentions[0]
+            if message.channel_mentions else message.channel
+        )
+
+        try:
+            overwrite = channel.overwrites_for(
+                message.guild.default_role
+            )
+
+            overwrite.send_messages = (
+                False if command == "lock" else None
+            )
+
+            await channel.set_permissions(
+                message.guild.default_role,
+                overwrite=overwrite
+            )
+
+            await message.channel.send(
+                f"{'🔒 Locked' if command == 'lock' else '🔓 Unlocked'} {channel.mention}."
+            )
+
+        except discord.Forbidden:
+            await message.channel.send("❌ Missing Manage Channels permission.")
+
+        return True
+
+    if command == "announce":
+        if "|" not in content:
+            await message.channel.send(
+                "Usage: `@Bot announce #channel | message`"
+            )
+            return True
+
+        _, announcement = content.split("|", 1)
+
+        target = (
+            message.channel_mentions[0]
+            if message.channel_mentions else message.channel
+        )
+
+        if not announcement.strip():
+            await message.channel.send("❌ Announcement cannot be empty.")
+            return True
+
+        try:
+            await target.send(
+                f"📢 **ANNOUNCEMENT**\n{announcement.strip()}"
+            )
+
+            await message.channel.send(
+                f"✅ Announcement sent to {target.mention}."
+            )
+
+        except discord.Forbidden:
+            await message.channel.send("❌ Missing Send Messages permission.")
+
+        return True
+
+    return False
+
+
+# =====================================
+# MESSAGE EVENT
+# =====================================
 
 @bot.event
 async def on_message(message):
     if message.author.bot:
         return
 
-    await moderate_message(message)
+    if message.guild:
+        handled = await natural_command(message)
 
-    if message.guild and bot.user in message.mentions:
-        if message.author.id == OWNER_ID:
-            prompt = message.content.replace(
-                f"<@{bot.user.id}>", ""
-            ).strip()
+        if handled:
+            return
 
-            if prompt:
-                try:
-                    answer = await ask_gemini(prompt)
-                    await message.reply(answer[:1900])
-                except Exception:
-                    await message.reply(
-                        "May problema sa AI service ngayon. Subukan ulit mamaya."
-                    )
+        await moderate_message(message)
+
+        # AI when bot is mentioned
+        if bot.user and bot.user in message.mentions:
+            if is_ai_allowed(message.guild.id, message.author.id):
+                prompt = re.sub(
+                    r"<@!?\d+>",
+                    "",
+                    message.content
+                ).strip()
+
+                if prompt:
+                    async with message.channel.typing():
+                        answer = await ask_gemini(prompt)
+
+                    for start in range(0, len(answer), 1900):
+                        await message.reply(
+                            answer[start:start + 1900],
+                            mention_author=False
+                        )
+            else:
+                await message.reply(
+                    "❌ You are not authorized to use the AI.",
+                    mention_author=False
+                )
 
     await bot.process_commands(message)
 
-# ================= AI ACCESS =================
 
-@bot.tree.command(name="ai_allow", description="Allow a member to use AI")
-@app_commands.checks.has_permissions(administrator=True)
-async def ai_allow(interaction: discord.Interaction, member: discord.Member):
-    db.execute(
-        "INSERT OR IGNORE INTO ai_access VALUES (?, ?)",
-        (interaction.guild_id, member.id)
-    )
-    db.commit()
-    await interaction.response.send_message(
-        f"✅ {member.mention} can use AI."
-    )
+# =====================================
+# AI SLASH COMMANDS
+# =====================================
 
-@bot.tree.command(name="ai_deny", description="Remove AI access")
-@app_commands.checks.has_permissions(administrator=True)
-async def ai_deny(interaction: discord.Interaction, member: discord.Member):
-    db.execute(
-        "DELETE FROM ai_access WHERE guild_id=? AND user_id=?",
-        (interaction.guild_id, member.id)
-    )
-    db.commit()
-    await interaction.response.send_message(
-        f"AI access removed from {member.mention}."
-    )
-
-@bot.tree.command(name="ai", description="Ask Gemini AI")
-@app_commands.describe(question="Your question")
+@bot.tree.command(name="ai", description="Ask the AI assistant")
+@app_commands.describe(question="Your question for the AI")
 async def ai_command(interaction: discord.Interaction, question: str):
-    allowed = db.execute(
-        "SELECT 1 FROM ai_access WHERE guild_id=? AND user_id=?",
-        (interaction.guild_id, interaction.user.id)
-    ).fetchone()
-
-    if not allowed and not is_owner(interaction.user):
+    if not interaction.guild:
         await interaction.response.send_message(
-            "❌ You do not have permission to use AI.",
-            ephemeral=True
+            "This command only works inside a server."
+        )
+        return
+
+    if not is_ai_allowed(interaction.guild.id, interaction.user.id):
+        await interaction.response.send_message(
+            "❌ You are not authorized to use the AI."
         )
         return
 
     await interaction.response.defer(thinking=True)
 
-    try:
-        answer = await ask_gemini(question)
-        await interaction.followup.send(answer[:1900])
-    except Exception:
+    answer = await ask_gemini(question)
+
+    for start in range(0, len(answer), 1900):
         await interaction.followup.send(
-            "May problema sa AI service ngayon. Subukan ulit mamaya."
+            answer[start:start + 1900]
         )
 
-# ================= MODERATION =================
 
-@bot.tree.command(name="warn", description="Warn a member")
-@app_commands.checks.has_permissions(moderate_members=True)
-async def warn(interaction: discord.Interaction, member: discord.Member, reason: str):
-    count = await warn_member(member, reason)
-    await interaction.response.send_message(
-        f"⚠️ {member.mention} warned. Total: {count}"
-    )
+@bot.tree.command(name="ai_allow", description="Allow a member to use AI")
+async def ai_allow(interaction: discord.Interaction, member: discord.Member):
+    if not await owner_only(interaction):
+        return
 
-@bot.tree.command(name="warnings", description="Check member warnings")
-@app_commands.checks.has_permissions(moderate_members=True)
-async def warnings(interaction: discord.Interaction, member: discord.Member):
-    count = get_warnings(interaction.guild_id, member.id)
-    await interaction.response.send_message(
-        f"⚠️ {member.mention} has {count} warning(s)."
-    )
+    if member.bot or member.id == OWNER_ID:
+        await public_reply(interaction, "❌ Cannot add this member.")
+        return
 
-@bot.tree.command(name="secondchance", description="Reset member warnings")
-@app_commands.checks.has_permissions(moderate_members=True)
-async def secondchance(interaction: discord.Interaction, member: discord.Member):
     db.execute(
-        "DELETE FROM warnings WHERE guild_id=? AND user_id=?",
-        (interaction.guild_id, member.id)
+        """
+        INSERT OR IGNORE INTO ai_users
+        (guild_id, user_id, added_by, created_at)
+        VALUES (?, ?, ?, ?)
+        """,
+        (
+            interaction.guild.id,
+            member.id,
+            interaction.user.id,
+            discord.utils.utcnow().isoformat()
+        )
     )
     db.commit()
-    await interaction.response.send_message(
-        f"✅ Warnings reset for {member.mention}."
+
+    await public_reply(
+        interaction,
+        f"✅ {member.mention} can now use AI."
     )
+
+
+@bot.tree.command(name="ai_deny", description="Remove a member's AI access")
+async def ai_deny(interaction: discord.Interaction, member: discord.Member):
+    if not await owner_only(interaction):
+        return
+
+    db.execute(
+        "DELETE FROM ai_users WHERE guild_id=? AND user_id=?",
+        (interaction.guild.id, member.id)
+    )
+    db.commit()
+
+    await public_reply(
+        interaction,
+        f"✅ AI access removed from {member.mention}."
+    )
+
+
+@bot.tree.command(name="ai_access", description="Show members allowed to use AI")
+async def ai_access(interaction: discord.Interaction):
+    if not await owner_only(interaction):
+        return
+
+    rows = db.execute(
+        "SELECT user_id FROM ai_users WHERE guild_id=?",
+        (interaction.guild.id,)
+    ).fetchall()
+
+    if not rows:
+        await public_reply(interaction, "No members have AI access.")
+        return
+
+    mentions = "\n".join(f"<@{row[0]}>" for row in rows)
+
+    await public_reply(
+        interaction,
+        f"🤖 **AI Authorized Members**\n{mentions}"
+    )
+
+
+# =====================================
+# ADMIN AUTHORIZATION
+# =====================================
+
+@bot.tree.command(name="authorize", description="Authorize a member to use admin commands")
+async def authorize(interaction: discord.Interaction, member: discord.Member):
+    if not await owner_only(interaction):
+        return
+
+    if member.bot or member.id == OWNER_ID:
+        await public_reply(interaction, "❌ Cannot authorize this member.")
+        return
+
+    db.execute(
+        """
+        INSERT OR IGNORE INTO authorized_users
+        (guild_id, user_id, added_by, created_at)
+        VALUES (?, ?, ?, ?)
+        """,
+        (
+            interaction.guild.id,
+            member.id,
+            interaction.user.id,
+            discord.utils.utcnow().isoformat()
+        )
+    )
+    db.commit()
+
+    await public_reply(
+        interaction,
+        f"✅ {member.mention} is now authorized to use Assistant Admin."
+    )
+
+
+@bot.tree.command(name="unauthorize", description="Remove admin authorization")
+async def unauthorize(interaction: discord.Interaction, member: discord.Member):
+    if not await owner_only(interaction):
+        return
+
+    db.execute(
+        "DELETE FROM authorized_users WHERE guild_id=? AND user_id=?",
+        (interaction.guild.id, member.id)
+    )
+    db.commit()
+
+    await public_reply(
+        interaction,
+        f"✅ Admin access removed from {member.mention}."
+    )
+
+
+@bot.tree.command(name="authorized", description="Show authorized admin members")
+async def authorized(interaction: discord.Interaction):
+    if not await owner_only(interaction):
+        return
+
+    rows = db.execute(
+        "SELECT user_id FROM authorized_users WHERE guild_id=?",
+        (interaction.guild.id,)
+    ).fetchall()
+
+    if not rows:
+        await public_reply(interaction, "No authorized members.")
+        return
+
+    mentions = "\n".join(f"<@{row[0]}>" for row in rows)
+
+    await public_reply(
+        interaction,
+        f"🛡️ **Authorized Admins**\n{mentions}"
+    )
+
+
+# =====================================
+# WARNING COMMANDS
+# =====================================
+
+@bot.tree.command(name="warn", description="Warn a member")
+async def warn_command(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    reason: str = "No reason provided"
+):
+    if not await check_access(interaction):
+        return
+
+    if not can_moderate(interaction.guild, member):
+        await public_reply(interaction, "❌ Cannot warn this member.")
+        return
+
+    result = await apply_warning(
+        interaction.guild,
+        member,
+        interaction.user,
+        reason
+    )
+
+    await public_reply(interaction, result)
+
+
+@bot.tree.command(name="warnings", description="Check a member's warnings")
+async def warnings_command(
+    interaction: discord.Interaction,
+    member: discord.Member
+):
+    if not await check_access(interaction):
+        return
+
+    rows = db.execute(
+        """
+        SELECT reason, created_at
+        FROM warnings
+        WHERE guild_id=? AND user_id=?
+        ORDER BY id DESC
+        LIMIT 20
+        """,
+        (interaction.guild.id, member.id)
+    ).fetchall()
+
+    count = get_warning_count(interaction.guild.id, member.id)
+
+    if not rows:
+        await public_reply(
+            interaction,
+            f"✅ {member.mention} has no warnings."
+        )
+        return
+
+    details = "\n".join(
+        f"• {reason} — {created_at}"
+        for reason, created_at in rows
+    )
+
+    await public_reply(
+        interaction,
+        f"⚠️ **Warnings for {member}**: {count}/4\n{details}"
+    )
+
+
+@bot.tree.command(name="secondchance", description="Clear a member's warnings and timeout")
+async def secondchance_command(
+    interaction: discord.Interaction,
+    member: discord.Member
+):
+    if not await owner_only(interaction):
+        return
+
+    clear_warnings(interaction.guild.id, member.id)
+
+    try:
+        await member.timeout(None, reason="Second chance")
+    except discord.HTTPException:
+        pass
+
+    await public_reply(
+        interaction,
+        f"💜 {member.mention} received a second chance. Warnings cleared."
+    )
+
+
+# =====================================
+# MODERATION COMMANDS
+# =====================================
 
 @bot.tree.command(name="kick", description="Kick a member")
-@app_commands.checks.has_permissions(kick_members=True)
-async def kick(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason"):
-    await member.kick(reason=reason)
-    await interaction.response.send_message(
-        f"👢 {member.mention} kicked. Reason: {reason}"
-    )
+async def kick_command(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    reason: str = "No reason provided"
+):
+    if not await check_access(interaction):
+        return
+
+    if not can_moderate(interaction.guild, member):
+        await public_reply(interaction, "❌ Cannot kick this member.")
+        return
+
+    try:
+        await member.kick(reason=reason)
+        await public_reply(interaction, f"👢 {member} has been kicked.")
+        await log_action(interaction.guild, f"👢 {member} kicked. Reason: {reason}")
+
+    except discord.Forbidden:
+        await public_reply(interaction, "❌ Missing Kick Members permission.")
+
 
 @bot.tree.command(name="ban", description="Ban a member")
-@app_commands.checks.has_permissions(ban_members=True)
-async def ban(interaction: discord.Interaction, member: discord.Member, reason: str = "No reason"):
-    await member.ban(reason=reason)
-    await interaction.response.send_message(
-        f"🔨 {member.mention} banned. Reason: {reason}"
-    )
+async def ban_command(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    reason: str = "No reason provided"
+):
+    if not await check_access(interaction):
+        return
+
+    if not can_moderate(interaction.guild, member):
+        await public_reply(interaction, "❌ Cannot ban this member.")
+        return
+
+    try:
+        await member.ban(reason=reason)
+        await public_reply(interaction, f"🔨 {member} has been banned.")
+        await log_action(interaction.guild, f"🔨 {member} banned. Reason: {reason}")
+
+    except discord.Forbidden:
+        await public_reply(interaction, "❌ Missing Ban Members permission.")
+
 
 @bot.tree.command(name="timeout", description="Timeout a member")
-@app_commands.checks.has_permissions(moderate_members=True)
-async def timeout_member(interaction: discord.Interaction, member: discord.Member, minutes: int = 60):
-    minutes = max(1, min(minutes, 40320))
-    await member.timeout(timedelta(minutes=minutes))
-    await interaction.response.send_message(
-        f"🔇 {member.mention} timed out for {minutes} minutes."
+async def timeout_command(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    minutes: app_commands.Range[int, 1, 40320],
+    reason: str = "No reason provided"
+):
+    if not await check_access(interaction):
+        return
+
+    if not can_moderate(interaction.guild, member):
+        await public_reply(interaction, "❌ Cannot timeout this member.")
+        return
+
+    try:
+        await member.timeout(
+            timedelta(minutes=minutes),
+            reason=reason
+        )
+
+        await public_reply(
+            interaction,
+            f"🔇 {member.mention} timed out for {minutes} minutes."
+        )
+
+        await log_action(
+            interaction.guild,
+            f"🔇 {member.mention} timeout: {minutes} minutes. Reason: {reason}"
+        )
+
+    except discord.Forbidden:
+        await public_reply(interaction, "❌ Missing Moderate Members permission.")
+
+
+@bot.tree.command(name="untimeout", description="Remove a member's timeout")
+async def untimeout_command(
+    interaction: discord.Interaction,
+    member: discord.Member
+):
+    if not await check_access(interaction):
+        return
+
+    if not can_moderate(interaction.guild, member):
+        await public_reply(interaction, "❌ Cannot remove timeout for this member.")
+        return
+
+    try:
+        await member.timeout(None, reason=f"Removed by {interaction.user}")
+        await public_reply(interaction, f"✅ Timeout removed for {member.mention}.")
+
+    except discord.Forbidden:
+        await public_reply(interaction, "❌ Missing Moderate Members permission.")
+
+
+# =====================================
+# PICTURE PERMISSION COMMANDS
+# =====================================
+
+@bot.tree.command(name="allowpicture", description="Allow a member to send pictures and files")
+async def allowpicture(
+    interaction: discord.Interaction,
+    member: discord.Member
+):
+    if not await check_access(interaction):
+        return
+
+    db.execute(
+        """
+        INSERT OR IGNORE INTO picture_users
+        (guild_id, user_id, added_by, created_at)
+        VALUES (?, ?, ?, ?)
+        """,
+        (
+            interaction.guild.id,
+            member.id,
+            interaction.user.id,
+            discord.utils.utcnow().isoformat()
+        )
+    )
+    db.commit()
+
+    await public_reply(
+        interaction,
+        f"🖼️ {member.mention} can now send pictures and files."
     )
 
-@bot.tree.command(name="untimeout", description="Remove timeout")
-@app_commands.checks.has_permissions(moderate_members=True)
-async def untimeout(interaction: discord.Interaction, member: discord.Member):
-    await member.timeout(None)
-    await interaction.response.send_message(
-        f"✅ Timeout removed for {member.mention}."
-    )
-
-# ================= PICTURE ACCESS =================
-
-@bot.tree.command(name="allowpicture", description="Allow member to send pictures")
-@app_commands.checks.has_permissions(manage_messages=True)
-async def allowpicture(interaction: discord.Interaction, member: discord.Member):
-    picture_access.add(member.id)
-    await interaction.response.send_message(
-        f"🖼️ Picture access allowed for {member.mention}."
-    )
 
 @bot.tree.command(name="denypicture", description="Remove picture permission")
-@app_commands.checks.has_permissions(manage_messages=True)
-async def denypicture(interaction: discord.Interaction, member: discord.Member):
-    picture_access.discard(member.id)
-    await interaction.response.send_message(
-        f"Picture access removed for {member.mention}."
+async def denypicture(
+    interaction: discord.Interaction,
+    member: discord.Member
+):
+    if not await check_access(interaction):
+        return
+
+    db.execute(
+        "DELETE FROM picture_users WHERE guild_id=? AND user_id=?",
+        (interaction.guild.id, member.id)
+    )
+    db.commit()
+
+    await public_reply(
+        interaction,
+        f"🚫 Picture permission removed from {member.mention}."
     )
 
-# ================= CHANNEL COMMANDS =================
+
+# =====================================
+# CHANNEL COMMANDS
+# =====================================
 
 @bot.tree.command(name="lock", description="Lock a channel")
-@app_commands.checks.has_permissions(manage_channels=True)
-async def lock(interaction: discord.Interaction):
-    overwrite = interaction.channel.overwrites_for(
-        interaction.guild.default_role
-    )
-    overwrite.send_messages = False
-    await interaction.channel.set_permissions(
-        interaction.guild.default_role, overwrite=overwrite
-    )
-    await interaction.response.send_message("🔒 Channel locked.")
+async def lock_command(
+    interaction: discord.Interaction,
+    channel: discord.TextChannel = None
+):
+    if not await check_access(interaction):
+        return
+
+    channel = channel or interaction.channel
+
+    try:
+        overwrite = channel.overwrites_for(interaction.guild.default_role)
+        overwrite.send_messages = False
+
+        await channel.set_permissions(
+            interaction.guild.default_role,
+            overwrite=overwrite
+        )
+
+        await public_reply(interaction, f"🔒 {channel.mention} locked.")
+
+    except discord.Forbidden:
+        await public_reply(interaction, "❌ Missing Manage Channels permission.")
+
 
 @bot.tree.command(name="unlock", description="Unlock a channel")
-@app_commands.checks.has_permissions(manage_channels=True)
-async def unlock(interaction: discord.Interaction):
-    overwrite = interaction.channel.overwrites_for(
-        interaction.guild.default_role
-    )
-    overwrite.send_messages = None
-    await interaction.channel.set_permissions(
-        interaction.guild.default_role, overwrite=overwrite
-    )
-    await interaction.response.send_message("🔓 Channel unlocked.")
+async def unlock_command(
+    interaction: discord.Interaction,
+    channel: discord.TextChannel = None
+):
+    if not await check_access(interaction):
+        return
+
+    channel = channel or interaction.channel
+
+    try:
+        overwrite = channel.overwrites_for(interaction.guild.default_role)
+        overwrite.send_messages = None
+
+        await channel.set_permissions(
+            interaction.guild.default_role,
+            overwrite=overwrite
+        )
+
+        await public_reply(interaction, f"🔓 {channel.mention} unlocked.")
+
+    except discord.Forbidden:
+        await public_reply(interaction, "❌ Missing Manage Channels permission.")
+
 
 @bot.tree.command(name="announce", description="Send an announcement")
-@app_commands.checks.has_permissions(manage_messages=True)
-async def announce(interaction: discord.Interaction, channel: discord.TextChannel, message: str):
-    await channel.send(message)
-    await interaction.response.send_message(
-        "✅ Announcement sent.", ephemeral=True
-    )
+async def announce_command(
+    interaction: discord.Interaction,
+    channel: discord.TextChannel,
+    message: str
+):
+    if not await check_access(interaction):
+        return
 
-# ================= START =================
+    try:
+        await channel.send(
+            f"📢 **ANNOUNCEMENT**\n{message}"
+        )
+
+        await public_reply(
+            interaction,
+            f"✅ Announcement sent to {channel.mention}."
+        )
+
+    except discord.Forbidden:
+        await public_reply(interaction, "❌ Missing Send Messages permission.")
+
+
+# =====================================
+# READY EVENT
+# =====================================
+
+@bot.event
+async def on_ready():
+    print(f"Logged in as {bot.user}")
+
+    try:
+        synced = await bot.tree.sync()
+        print(f"Synced {len(synced)} slash commands.")
+    except Exception as error:
+        print("COMMAND SYNC ERROR:", repr(error))
+
+
+@bot.event
+async def on_error(event, *args, **kwargs):
+    print("BOT EVENT ERROR:", event)
+
+
+# =====================================
+# START BOT
+# =====================================
 
 bot.run(TOKEN)
